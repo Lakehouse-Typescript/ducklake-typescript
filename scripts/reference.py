@@ -86,6 +86,22 @@ with duckdb.connect(config=config) as db:
     catalog = literal("ducklake:sqlite:" + path)
     if mode == "roundtrip":
         result = roundtrip(db, catalog, *args)
+    elif mode == "calendar":
+        db.execute(f"ATTACH {catalog} AS lake (DATA_PATH {literal(path + '.files')}, DATA_INLINING_ROW_LIMIT 0)")
+        db.execute("CREATE TABLE lake.precise (ts TIMESTAMP_NS)")
+        db.execute("ALTER TABLE lake.precise SET PARTITIONED BY (year(ts), month(ts), day(ts), hour(ts))")
+        db.execute("INSERT INTO lake.precise VALUES (make_timestamp_ns(-500)), (make_timestamp_ns(-499)), "
+                   "(make_timestamp_ns(86399999999500))")
+        db.execute("CREATE TABLE lake.events (id INTEGER, ts TIMESTAMP)")
+        db.execute("ALTER TABLE lake.events SET PARTITIONED BY (year(ts), month(ts), day(ts), hour(ts))")
+        db.execute("INSERT INTO lake.events VALUES (1, '2024-02-29 23:59:59.999999'), (2, NULL)")
+        result = db.execute("SELECT id FROM lake.current_snapshot()").fetchone()[0]
+    elif mode == "verify_calendar":
+        db.execute(f"ATTACH {catalog} AS lake (DATA_INLINING_ROW_LIMIT 0)")
+        sql = "SELECT id, ts::VARCHAR AS ts FROM lake.events"
+        result = [read(db, int(args[0]), sql), read(db, sql=sql)]
+        db.execute("INSERT INTO lake.epochs VALUES (6, '1970-01-01 00:00:00')")
+        result.append(read(db, sql="SELECT id, ts::VARCHAR AS ts FROM lake.epochs"))
     elif mode == "partitioned":
         result = partitioned(db, catalog)
     elif mode == "mixed":

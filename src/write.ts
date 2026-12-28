@@ -7,7 +7,8 @@ import { inline } from './inline.js';
 import { register, saveStats } from './files.js';
 import { childPath } from './storage.js';
 import type { DataFile, Predicate, Table } from './types.js';
-import { formatLiteral, normalizeValue, type Row } from './values.js';
+import { partitionValue, validatePartition } from './partition.js';
+import { normalizeValue, type Row } from './values.js';
 
 function normalize(entry: Table, input: Row) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected a row object');
@@ -28,12 +29,12 @@ interface Batch {
 }
 
 function partition(entry: Table, rows: readonly Row[], rowIds?: number[]) {
-  if (entry.transforms.some(t => t !== 'identity')) throw new Error('Writes require identity partitioning');
   const groups = new Map<string, Batch>();
   const keys = entry.partitionBy.map(key => entry.columns.find(col => col.name === key)!);
+  keys.forEach((column, i) => validatePartition(column.type, entry.transforms[i]));
   for (const [index, input] of rows.entries()) {
     const row = normalize(entry, input);
-    const values = keys.map(col => formatLiteral(col.type, row[col.name]));
+    const values = keys.map((col, i) => partitionValue(col.type, row[col.name], entry.transforms[i]));
     if (values.some(value => value?.includes('\0'))) throw new Error('A partition value cannot contain NUL');
     const key = JSON.stringify(values);
     let batch = groups.get(key);
@@ -49,7 +50,8 @@ async function insert(tx: Commit, entry: Table, rows: readonly Row[], rowIds?: n
   const stats = await tableStats(tx, entry.id);
   for (const batch of partition(entry, rows, rowIds)) {
     const data = await encodeData(entry.columns, batch.rows, rowIds ? batch.ids : undefined);
-    const dir = batch.keys.map((val, i) => encodeURIComponent(entry.partitionBy[i]) + '='
+    const dir = batch.keys.map((val, i) => encodeURIComponent(
+      entry.transforms[i] === 'identity' ? entry.partitionBy[i] : entry.transforms[i]) + '='
       + encodeURIComponent(val ?? '__HIVE_DEFAULT_PARTITION__') + '/').join('');
     const path = dir + 'ducklake-' + randomUUID() + '.parquet';
     await tx.write(childPath(entry.path, path, true), data.bytes);
@@ -86,7 +88,7 @@ export type Update = (row: Readonly<Row>) => Row;
 
 export async function modify(tx: Commit, name: string, predicate: Predicate, update?: Update) {
   if (typeof predicate !== 'function') throw new Error('Expected a predicate');
-  const { entry, files, inline } = await plan(tx, name, {});
+  const { entry, files, inline, inlineDeletes } = await plan(tx, name, {});
   const replacements: Row[] = [];
   const ids: number[] = [];
   function replace(row: Row, id: number) {
@@ -99,9 +101,10 @@ export async function modify(tx: Commit, name: string, predicate: Predicate, upd
     ids.push(id);
   }
   for (const file of files) {
-    const { rows, prior } = await readFileRows(tx.storage, file, entry.columns, tx.id);
+    const prior: number[] = [];
+    const rows = readFileRows(tx.storage, file, entry.columns, tx.id, { inlineDeletes: inlineDeletes(file) }, prior);
     const positions: number[] = [];
-    for (const { row, position, rowId } of rows) {
+    for await (const { row, position, rowId } of rows) {
       if (!matches(predicate, row)) continue;
       positions.push(position);
       if (update && rowId === undefined && file.rowIdStart === null) throw new Error('Missing row ID');
@@ -109,7 +112,7 @@ export async function modify(tx: Commit, name: string, predicate: Predicate, upd
     }
     if (positions.length) await markDeleted(tx, entry, file, [...prior, ...positions]);
   }
-  for (const { row, rowId, relation } of inline) {
+  for await (const { row, rowId, relation } of inline) {
     if (!matches(predicate, row)) continue;
     replace(row, rowId);
     await tx.sql.run(`UPDATE ${quote(relation)} SET _ducklake_end_snapshot = ?

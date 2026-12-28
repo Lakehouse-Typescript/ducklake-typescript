@@ -169,8 +169,37 @@ async function mixedStorage(catalog) {
   console.log('DuckDB matched all snapshots of the registered Parquet and SQL inline batches.');
 }
 
+async function calendar(catalog) {
+  const before = reference('calendar', catalog);
+  const lake = await DuckLake.open({ catalog });
+  try {
+    const native = (await lake.planFiles('precise')).map(f => f.partitionValues).sort();
+    assert.equal(native.length, 3);
+    await lake.append('precise', [{ ts: -500n }, { ts: -499n }, { ts: 86_399_999_999_500n }]);
+    const combined = (await lake.planFiles('precise')).map(f => f.partitionValues).sort();
+    assert.deepEqual(combined, [...native, ...native].sort());
+    assert.deepEqual((await lake.getTable('events')).transforms, ['year', 'month', 'day', 'hour']);
+    await lake.append('events', [{ id: 3, ts: '2024-03-01 01:00:00' }]);
+    await lake.update('events', row => row.id === 1, () => ({ ts: '2024-03-01 00:00:00' }));
+    await lake.createTable('epochs', [{ name: 'id', type: 'int32' }, { name: 'ts', type: 'timestamp' }],
+      { partitionBy: [{ column: 'ts', transform: 'epoch_month' }] });
+    await lake.append('epochs', [{ id: 5, ts: '1969-12-31 23:59:59.999999' }]);
+  } finally { await lake.close(); }
+  assert.deepEqual(reference('verify_calendar', catalog, String(before)), [
+    [{ id: 1, ts: '2024-02-29 23:59:59.999999' }, { id: 2, ts: null }],
+    [{ id: 1, ts: '2024-03-01 00:00:00' }, { id: 2, ts: null }, { id: 3, ts: '2024-03-01 01:00:00' }],
+    [{ id: 5, ts: '1969-12-31 23:59:59.999999' }, { id: 6, ts: '1970-01-01 00:00:00' }],
+  ]);
+  const reopened = await DuckLake.open({ catalog });
+  try {
+    assert.deepEqual((await reopened.planFiles('epochs')).map(f => f.partitionValues), [['-1'], ['0']]);
+  } finally { await reopened.close(); }
+  console.log('DuckDB verified a month-boundary update and shared epoch partitions with TypeScript.');
+}
+
 const directory = await mkdtemp(join(tmpdir(), 'ducklake-reference-'));
 try {
+  await calendar(join(directory, 'calendar.sqlite'));
   await roundtrip(join(directory, 'typescript.sqlite'));
   await partitioned(join(directory, 'partitioned.sqlite'));
   await readReference(join(directory, 'duckdb.sqlite'));

@@ -1,7 +1,8 @@
 import { columnsAt, lookup, quote, table, visible } from './catalog.js';
-import { decodeData, decodeDeletes } from './parquet.js';
+import { streamData, streamDeletes } from './parquet.js';
 import type { Context } from './snapshots.js';
-import { childPath, type FileStore } from './storage.js';
+import type { SqlCatalog } from './sql.js';
+import { childPath, openFile, type FileStore } from './storage.js';
 import type { DataFile, Predicate, ReadOptions, Table } from './types.js';
 import { compareValues, normalizeValue, parseLiteral, parseStat, type Column, type Row, type Value } from './values.js';
 
@@ -57,7 +58,7 @@ function excluded({ column, value }: Equality, stats: Bounds) {
   }
 }
 
-async function files({ sql, id }: Context, entry: Table, filters: Equality[]) {
+async function files({ sql, id }: Context, entry: Table, filters: Equality[], deferred?: Set<number>) {
   const rows = await sql.all<FileRow>(`SELECT f.*, d.delete_file_id, d.path AS delete_path,
     d.path_is_relative AS delete_relative, d.format, d.encryption_key AS delete_key, d.delete_count,
     d.file_size_bytes AS delete_size, d.footer_size AS delete_footer, d.row_group_count AS delete_groups,
@@ -121,11 +122,42 @@ async function files({ sql, id }: Context, entry: Table, filters: Equality[]) {
   }
   const deletes = 'ducklake_inlined_delete_' + entry.id;
   if (plan.size && await sql.tableExists(deletes)) {
-    const positions = await sql.all<{file_id: number; row_id: number}>(
-      `SELECT file_id, row_id FROM ${quote(deletes)} WHERE begin_snapshot <= ?`, id);
-    for (const pos of positions) plan.get(pos.file_id)?.inlineDeletes.push(pos.row_id);
+    if (deferred) {
+      const affected = await sql.all<{ file_id: number }>(
+        `SELECT DISTINCT file_id FROM ${quote(deletes)} WHERE begin_snapshot <= ?`, id);
+      for (const { file_id } of affected) if (plan.has(file_id)) deferred.add(file_id);
+    } else {
+      // planFiles() exposes the actual positions. Scans page them only when reaching an affected file.
+      const positions = await sql.all<{ file_id: number; row_id: number }>(
+        `SELECT file_id, row_id FROM ${quote(deletes)} WHERE begin_snapshot <= ?`, id);
+      for (const pos of positions) plan.get(pos.file_id)?.inlineDeletes.push(pos.row_id);
+    }
   }
   return [...plan.values()];
+}
+
+const pageSize = 512;
+
+async function* inlinePositions(ctx: Context, tableId: number, file: DataFile, catalog?: SqlCatalog, signal?: AbortSignal) {
+  const relation = quote('ducklake_inlined_delete_' + tableId);
+  let after: number | undefined;
+  for (;;) {
+    signal?.throwIfAborted();
+    const query = (sql: Context['sql']) => sql.all<{ row_id: number }>(
+      `SELECT row_id FROM ${relation} WHERE file_id = ? AND begin_snapshot <= ?
+       ${after === undefined ? '' : 'AND row_id > ?'} ORDER BY row_id LIMIT ${pageSize}`,
+      file.id, ctx.id, ...(after === undefined ? [] : [after]));
+    const positions = catalog ? await catalog.transaction('read', query) : await query(ctx.sql);
+    for (const { row_id } of positions) {
+      signal?.throwIfAborted();
+      if (!Number.isSafeInteger(row_id) || row_id < 0 || row_id >= file.recordCount) {
+        throw new Error('Invalid delete position');
+      }
+      after = row_id;
+      yield row_id;
+    }
+    if (positions.length < pageSize) return;
+  }
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -136,7 +168,7 @@ interface InlineRow {
   relation: string;
 }
 
-async function inlineRows(ctx: Context, entry: Table) {
+async function inlineRows(ctx: Context, entry: Table, catalog?: SqlCatalog) {
   const { sql, id } = ctx;
   const versions = await sql.all<{ table_name: string; begin_snapshot: number }>(
     `SELECT d.table_name, v.begin_snapshot FROM ducklake_inlined_data_tables d
@@ -144,7 +176,7 @@ async function inlineRows(ctx: Context, entry: Table) {
        SELECT max(s.schema_version) FROM ducklake_schema_versions s
        WHERE s.table_id = d.table_id AND s.schema_version <= d.schema_version)
      WHERE d.table_id = ? AND v.begin_snapshot <= ? ORDER BY v.begin_snapshot`, entry.id, id);
-  const result: InlineRow[] = [];
+  const sources: { relation: string; select: string[]; fields: (Column | undefined)[] }[] = [];
   for (const { table_name: relation, begin_snapshot } of versions) {
     if (!new RegExp('^ducklake_inlined_data_' + entry.id + '_[0-9]+$').test(relation)) {
       throw new Error('Unexpected inline data table name');
@@ -162,27 +194,41 @@ async function inlineRows(ctx: Context, entry: Table) {
       const expression = field.type.endsWith('int64') ? `CAST(${name} AS TEXT)` : name;
       return expression + ' AS c' + i;
     });
-    const values = await sql.all<Record<string, Value>>(`SELECT ${['_ducklake_row_id', ...select].join(', ')}
-      FROM ${quote(relation)} WHERE _ducklake_begin_snapshot <= ?
-      AND (_ducklake_end_snapshot IS NULL OR _ducklake_end_snapshot > ?) ORDER BY _ducklake_row_id`, id, id);
-    for (const cells of values) {
-      const row = Object.fromEntries(entry.columns.map((col, index) => {
-        let value = cells['c' + index];
-        if (value instanceof Uint8Array && (col.type === 'varchar' || col.type === 'json')) {
-          // The PostgreSQL extension stores these as BYTEA so they can contain NUL.
-          value = utf8.decode(value);
+    sources.push({ relation, select, fields });
+  }
+  async function* rows(): AsyncGenerator<InlineRow> {
+    for (const { select, relation, fields } of sources) {
+      let after = -1;
+      for (;;) {
+        // Reopen short read transactions at the pinned snapshot so paused scans release the catalog.
+        const query = (session: typeof sql) => session.all<Record<string, Value>>(
+          `SELECT ${['_ducklake_row_id', ...select].join(', ')}
+           FROM ${quote(relation)} WHERE _ducklake_begin_snapshot <= ?
+           AND (_ducklake_end_snapshot IS NULL OR _ducklake_end_snapshot > ?)
+           AND _ducklake_row_id > ? ORDER BY _ducklake_row_id LIMIT ${pageSize}`, id, id, after);
+        const values = catalog ? await catalog.transaction('read', query) : await query(sql);
+        for (const cells of values) {
+          const row = Object.fromEntries(entry.columns.map((col, index) => {
+            let value = cells['c' + index];
+            if (value instanceof Uint8Array && (col.type === 'varchar' || col.type === 'json')) {
+              // The PostgreSQL extension stores these as BYTEA so they can contain NUL.
+              value = utf8.decode(value);
+            }
+            let parsed = col.initialDefault;
+            if (fields[index]) {
+              parsed = typeof value === 'string' || (col.type === 'boolean' && typeof value === 'number')
+                ? parseLiteral(col.type, String(value)) : normalizeValue(col.type, value);
+            }
+            return [col.name, parsed];
+          }));
+          after = Number(cells._ducklake_row_id);
+          yield { row, rowId: after, relation };
         }
-        let parsed = col.initialDefault;
-        if (fields[index]) {
-          parsed = typeof value === 'string' || (col.type === 'boolean' && typeof value === 'number')
-            ? parseLiteral(col.type, String(value)) : normalizeValue(col.type, value);
-        }
-        return [col.name, parsed];
-      }));
-      result.push({ row, rowId: Number(cells._ducklake_row_id), relation });
+        if (values.length < pageSize) break;
+      }
     }
   }
-  return result;
+  return rows();
 }
 
 export function matches(predicate: Predicate, row: Row): boolean {
@@ -191,7 +237,8 @@ export function matches(predicate: Predicate, row: Row): boolean {
   return result;
 }
 
-export async function plan(ctx: Context, name: string, options: ReadOptions, includeInline = true) {
+export async function plan(ctx: Context, name: string, options: ReadOptions, includeInline = true, catalog?: SqlCatalog) {
+  options.signal?.throwIfAborted();
   const entry = await table(ctx, name);
   const { where, limit } = options;
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) throw new Error('Invalid row limit');
@@ -206,30 +253,69 @@ export async function plan(ctx: Context, name: string, options: ReadOptions, inc
   const needed = projection && typeof where !== 'function'
     ? new Set([...projection, ...filters.map(filter => filter.column.name)]) : undefined;
   const columns = needed ? entry.columns.filter(column => needed.has(column.name)) : entry.columns;
+  const deferred = new Set<number>();
   return {
     entry, columns, id: ctx.id, storage: ctx.storage, predicate, projection, limit,
-    files: await files(ctx, entry, filters),
-    inline: includeInline && limit !== 0 ? await inlineRows(ctx, { ...entry, columns }) : [],
+    signal: options.signal, readLimits: options.readLimits, filtered: typeof where === 'function' || filters.length > 0,
+    files: includeInline && limit === 0 ? [] : await files(ctx, entry, filters, includeInline ? deferred : undefined),
+    inlineDeletes: (file: DataFile) => deferred.has(file.id)
+      ? inlinePositions(ctx, entry.id, file, catalog, options.signal) : undefined,
+    inline: includeInline && limit !== 0 ? await inlineRows(ctx, { ...entry, columns }, catalog) : [],
   };
 }
 
 export type Plan = Awaited<ReturnType<typeof plan>>;
 
-export async function readFileRows(storage: FileStore, file: DataFile, columns: Column[], id: number) {
-  const data = await decodeData(await storage.read(file.path), columns, id, file.mapping, file.partialMax);
-  if ((file.partialMax === null || file.partialMax <= id) && data.length !== file.recordCount) {
-    throw new Error('Parquet row count differs from the catalog: ' + file.path);
-  }
+type FileOptions = Pick<ReadOptions, 'limit' | 'signal' | 'readLimits'> & {
+  inlineDeletes?: AsyncGenerator<number, void>;
+};
+
+async function* deletePositions(storage: FileStore, file: DataFile, id: number,
+  { signal, readLimits }: FileOptions) {
   const del = file.deleteFile;
-  const prior = del ? await decodeDeletes(await storage.read(del.path), id, del.partialMax) : [];
-  if (del && (del.partialMax === null || del.partialMax <= id) && prior.length !== del.deleteCount) {
-    throw new Error('Parquet delete count differs from the catalog: ' + del.path);
+  if (!del) return;
+  await using opened = await openFile(storage, del.path, del.sizeBytes, signal);
+  let previous = -1;
+  for await (const position of streamDeletes(opened.file, id, del.partialMax, {
+    signal, readLimits,
+    expectedCount: del.partialMax === null || del.partialMax <= id ? del.deleteCount : undefined,
+  })) {
+    if (position < previous || position >= file.recordCount) throw new Error('Invalid delete position or order');
+    previous = position;
+    yield position;
   }
-  const hidden = new Set([...prior, ...file.inlineDeletes]);
-  for (const pos of hidden) {
-    if (!Number.isSafeInteger(pos) || pos < 0 || pos >= file.recordCount) throw new Error('Invalid delete position');
+}
+
+/** Merge sorted deletes with physical row positions. Retain prior positions only for a replacement delete file. */
+export async function* readFileRows(storage: FileStore, file: DataFile, columns: Column[], id: number,
+  options: FileOptions = {}, prior?: number[]) {
+  const { signal, readLimits, limit, inlineDeletes } = options;
+  const deletes = deletePositions(storage, file, id, options);
+  async function advance(positions?: AsyncGenerator<number, void>, keep?: number[]) {
+    const next = await positions?.next();
+    if (!next || next.done) return Infinity;
+    keep?.push(next.value);
+    return next.value;
   }
-  return { prior, rows: data.filter(item => !hidden.has(item.position)) };
+  const partial = file.partialMax !== null && file.partialMax > id;
+  try {
+    let removed = await advance(deletes, prior);
+    let inlined = await advance(inlineDeletes);
+    await using opened = await openFile(storage, file.path, file.sizeBytes, signal);
+    for await (const item of streamData(opened.file, columns, id, file.mapping, file.partialMax, {
+      signal, readLimits, expectedCount: partial ? undefined : file.recordCount,
+      limit: !partial && !inlineDeletes && !file.deleteFile ? limit : undefined,
+    })) {
+      while (removed < item.position) removed = await advance(deletes, prior);
+      while (inlined < item.position) inlined = await advance(inlineDeletes);
+      if (removed !== item.position && inlined !== item.position) yield item;
+    }
+    while (removed !== Infinity) removed = await advance(deletes, prior);
+    while (inlined !== Infinity) inlined = await advance(inlineDeletes);
+  } finally {
+    await inlineDeletes?.return();
+    await deletes.return();
+  }
 }
 
 export async function* scanRows(input: Plan) {
@@ -240,14 +326,19 @@ export async function* scanRows(input: Plan) {
     return projection ? Object.fromEntries(projection.map(name => [name, row[name]])) : row;
   }
   for (const file of files) {
-    const { rows } = await readFileRows(storage, file, columns, id);
-    for (const { row } of rows) {
+    const rows = readFileRows(storage, file, columns, id, {
+      signal: input.signal, readLimits: input.readLimits, inlineDeletes: input.inlineDeletes(file),
+      limit: !input.filtered && limit !== undefined ? limit - count : undefined,
+    });
+    for await (const { row } of rows) {
       if (!matches(predicate, row)) continue;
       yield project(row);
       if (++count === limit) return;
     }
   }
-  for (const { row } of inline) {
+  input.signal?.throwIfAborted();
+  for await (const { row } of inline) {
+    input.signal?.throwIfAborted();
     if (!matches(predicate, row)) continue;
     yield project(row);
     if (++count === limit) return;

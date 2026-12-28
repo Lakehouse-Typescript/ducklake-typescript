@@ -9,8 +9,8 @@ import { Commit, history, snapshot, type Context } from './snapshots.js';
 import { CommitOutcomeUnknownError, SQLiteCatalog, type SqlCatalog } from './sql.js';
 import { LocalFileStore, rootPath, type FileStore } from './storage.js';
 import type {
-  AppendOptions, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
-  Predicate, ReadOptions, Snapshot, Table,
+  AddFilesOptions, AppendOptions, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
+  PartitionKey, Predicate, ReadOptions, Snapshot, Table,
 } from './types.js';
 import type { DataType, Row, Value } from './values.js';
 import { append, modify, type Update } from './write.js';
@@ -82,7 +82,7 @@ class Operations<Result> {
     return this.mutate(options, tx => ddl.alterColumn(tx, name, column, { type }));
   }
 
-  setPartitioning(name: string, keys: readonly string[], options: CommitOptions = {}) {
+  setPartitioning(name: string, keys: readonly PartitionKey[], options: CommitOptions = {}) {
     return this.mutate(options, tx => ddl.setPartitioning(tx, name, keys));
   }
 
@@ -91,8 +91,9 @@ class Operations<Result> {
     return this.mutate(commit, tx => append(tx, name, rows, inline));
   }
 
-  addFiles(name: string, paths: readonly string[], options: CommitOptions = {}) {
-    return this.mutate(options, tx => addFiles(tx, name, paths));
+  addFiles(name: string, paths: readonly string[], options: AddFilesOptions = {}) {
+    const { signal, readLimits, ...commit } = options;
+    return this.mutate(commit, tx => addFiles(tx, name, paths, { signal, readLimits }));
   }
 
   delete(name: string, where: Predicate, options: CommitOptions = {}) {
@@ -227,11 +228,11 @@ export class DuckLake extends Operations<Snapshot> {
 
   /** Pin the metadata plan before starting file I/O. */
   async *scan(name: string, options: ReadOptions = {}) {
-    yield* scanRows(await this.view(options, ctx => plan(ctx, name, options)));
+    yield* scanRows(await this.view(options, ctx => plan(ctx, name, options, true, this.sql)));
   }
 
   override async read(name: string, options: ReadOptions = {}) {
-    return collect(await this.view(options, ctx => plan(ctx, name, options)));
+    return collect(await this.view(options, ctx => plan(ctx, name, options, true, this.sql)));
   }
 
   async close() {

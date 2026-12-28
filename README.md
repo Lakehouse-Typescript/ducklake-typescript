@@ -2,6 +2,8 @@
 
 Read and write [DuckLake 1.1](https://ducklake.select/docs/stable/specification/introduction) tables from Node.js with SQLite or PostgreSQL catalogs. Use TypeScript to evolve schemas and query snapshots. [Parquet TypeScript](https://www.npmjs.com/package/parquet-typescript) encodes data files and position deletes.
 
+Use [streaming scans](GUIDE.md#streaming-scans) to read selected columns from local files or [object storage](GUIDE.md#object-storage). A limit or an early exit releases the open data and delete readers.
+
 ## Quick start
 
 Use Node.js 22.18+ in this checkout. The [orders example](examples/orders.ts) creates a temporary catalog, commits two orders, deletes one and prints both versions.

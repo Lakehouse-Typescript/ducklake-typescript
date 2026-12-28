@@ -1,4 +1,6 @@
-import { readParquet, readParquetLayout } from 'parquet-typescript';
+import { readParquetLayout, streamParquet, type ParquetFileLayout, type RangeFile } from 'parquet-typescript';
+import { memoryFile } from './storage.js';
+import type { ReadOptions } from './types.js';
 import { parquetReadBuffer, parquetReadChunks, parquetWrite, type parquetTypes } from 'parquet-typescript/internal';
 import { compareValues, decimalParts, formatStat, normalizeValue } from './values.js';
 import type { Column, DataType, Row, Value } from './values.js';
@@ -13,11 +15,15 @@ export interface ColumnStats {
   sizeBytes: number | null;
 }
 
-export interface EncodedFile {
-  bytes: Uint8Array;
+export interface FileSummary {
+  sizeBytes: number;
   footerSize: number;
   rowGroupCount: number;
   stats: ColumnStats[];
+}
+
+export interface EncodedFile extends FileSummary {
+  bytes: Uint8Array;
 }
 
 // DuckLake uses the reserved Iceberg field IDs for file positions and row lineage.
@@ -105,27 +111,40 @@ function physicalValue(type: DataType, value: Value) {
   return value;
 }
 
-export function statistics({ id, type }: Field, values: Value[]): ColumnStats {
+export function columnStatistics({ id, type }: Field) {
   let min: Value = null;
   let max: Value = null;
+  let valueCount = 0;
   let nullCount = 0;
   let containsNaN = false;
-  for (const value of values) {
-    if (value === null) nullCount++;
-    else if (Number.isNaN(value)) containsNaN = true;
-    else {
-      if (min === null || compareValues(type, value, min) < 0) min = value;
-      if (max === null || compareValues(type, value, max) > 0) max = value;
-    }
-  }
-  // SQL text parameters can lose bytes after a NUL. Keep both bounds unknown in that case.
-  if (typeof min === 'string' && min.includes('\0') || typeof max === 'string' && max.includes('\0')) {
-    min = max = null;
-  }
   return {
-    columnId: id, valueCount: values.length - nullCount, nullCount,
-    min: formatStat(type, min), max: formatStat(type, max), containsNaN, sizeBytes: null,
+    add(value: Value) {
+      if (value === null) {
+        nullCount++;
+        return;
+      }
+      valueCount++;
+      if (Number.isNaN(value)) containsNaN = true;
+      else {
+        if (min === null || compareValues(type, value, min) < 0) min = value;
+        if (max === null || compareValues(type, value, max) > 0) max = value;
+      }
+    },
+    finish(): ColumnStats {
+      // SQL text parameters can lose bytes after a NUL. Keep both bounds unknown in that case.
+      const unknown = typeof min === 'string' && min.includes('\0') || typeof max === 'string' && max.includes('\0');
+      return {
+        columnId: id, valueCount, nullCount, containsNaN, sizeBytes: null,
+        min: unknown ? null : formatStat(type, min), max: unknown ? null : formatStat(type, max),
+      };
+    },
   };
+}
+
+export function statistics(field: Field, values: Value[]): ColumnStats {
+  const stats = columnStatistics(field);
+  for (const value of values) stats.add(value);
+  return stats.finish();
 }
 
 function encode(fields: Field[], values: Value[][]): EncodedFile {
@@ -149,7 +168,7 @@ function encode(fields: Field[], values: Value[][]): EncodedFile {
     stat.sizeBytes = metadata.row_groups.reduce((size, group) =>
       size + Number(group.columns[index].meta_data!.total_compressed_size), 0);
   }
-  return { bytes, footerSize, rowGroupCount: metadata.row_groups.length, stats };
+  return { bytes, sizeBytes: bytes.length, footerSize, rowGroupCount: metadata.row_groups.length, stats };
 }
 
 export async function encodeData(columns: Column[], rows: Row[], rowIds?: number[]): Promise<EncodedFile> {
@@ -179,8 +198,17 @@ function identifier(value: unknown, label: string): number {
   return value;
 }
 
-async function readFields(bytes: Uint8Array, ids: number[], mapping?: Record<string, number>) {
-  const { tree, metadata } = await readParquetLayout(bytes);
+interface ReaderOptions extends Pick<ReadOptions, 'readLimits' | 'signal' | 'limit'> {
+  expectedCount?: number;
+  layout?: ParquetFileLayout;
+}
+
+async function readFields(file: RangeFile, ids: number[], options: ReaderOptions, mapping?: Record<string, number>) {
+  const { signal, readLimits, limit, expectedCount } = options;
+  const { tree, metadata } = options.layout ?? await readParquetLayout(file, { signal, readLimits });
+  if (expectedCount !== undefined && metadata.num_rows !== BigInt(expectedCount)) {
+    throw new Error(ids.includes(POSITION) ? 'Parquet delete count differs from the catalog' : 'Parquet row count differs from the catalog');
+  }
   const fields = new Map<number, Element>();
   for (const { element } of tree.children) {
     // A registered file can carry unrelated IDs or extra columns ignored at import.
@@ -201,25 +229,68 @@ async function readFields(bytes: Uint8Array, ids: number[], mapping?: Record<str
     if (timestampUnit(field) === 'MILLIS') millis.push(field.name);
     else selected.push(field.name);
   }
-  const rows = await readParquet(bytes, { columns: selected });
-  if (millis.length && rows.length) {
-    // Read raw INT64 values before conversion. The generic timestamp decoder
-    // scales every millisecond value, including DuckDB's infinity sentinels.
-    const chunks = await parquetReadChunks.readFullParquetChunks(
-      parquetReadBuffer.parquetBytesBuffer(bytes), metadata, rows.length, millis, {}, millis,
-    );
-    for (const [name, pages] of chunks) {
-      for (const { rowStart, rowEnd, columnData } of pages) {
-        for (let i = rowStart; i < rowEnd; i++) {
-          const raw = columnData[i - rowStart];
-          if (raw !== null && typeof raw !== 'bigint') throw new Error('Expected INT64 millisecond timestamp');
-          const value = raw === null || isInfiniteTimestamp(raw) ? raw : raw * 1000n;
-          Object.defineProperty(rows[i], name, { value, enumerable: true });
-        }
+  if (readLimits?.rowGroupBytes !== undefined) {
+    const budget = readLimits.rowGroupBytes;
+    if (!Number.isSafeInteger(budget) || budget <= 0) throw new RangeError('Invalid rowGroupBytes');
+    const names = new Set([...selected, ...millis]);
+    let offset = 0;
+    for (const group of metadata.row_groups) {
+      if (limit !== undefined && offset >= limit) break;
+      let bytes = 0n;
+      for (const { meta_data: column } of group.columns) {
+        if (column && names.has(column.path_in_schema[0])) bytes += column.total_uncompressed_size;
       }
+      if (bytes > BigInt(budget)) throw new RangeError('Projected Parquet row group exceeds rowGroupBytes');
+      offset += Number(group.num_rows);
     }
   }
-  return { fields, rows };
+  async function* records() {
+    const count = Math.min(identifier(metadata.num_rows, 'row count'), limit ?? Infinity);
+    const normal = selected.length ? streamParquet(file, {
+      columns: selected, limit, signal, readLimits, rowGroupConcurrency: 1,
+    })[Symbol.asyncIterator]() : undefined;
+    // Decode the raw INT64 millis one group at a time to retain DuckDB's infinity sentinels.
+    const buffer = parquetReadBuffer.parquetRangeBuffer({
+      size: file.size,
+      async read(offset, length, request) {
+        const data = await file.read(offset, length, request);
+        return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      },
+    }, signal);
+    let remaining = count;
+    try {
+      for (const group of metadata.row_groups) {
+        if (!remaining) break;
+        const length = identifier(group.num_rows, 'row group length');
+        const take = Math.min(length, remaining);
+        if (!take) continue;
+        const chunks = millis.length ? await parquetReadChunks.readFullParquetChunks(
+          buffer, { ...metadata, row_groups: [group], num_rows: group.num_rows }, length, millis,
+          { parquetReadSignal: signal, readLimits }, millis, undefined, undefined, undefined, take,
+        ) : undefined;
+        const raw = Array.from(chunks ?? [], ([name, pages]) => ({ name, pages, index: 0 }));
+        for (let i = 0; i < take; i++) {
+          signal?.throwIfAborted();
+          const next = await normal?.next();
+          if (next?.done) throw new Error('Parquet data ended before the declared row count');
+          const record = next?.value ?? {};
+          for (const column of raw) {
+            while (column.pages[column.index].rowEnd <= i) column.index++;
+            const { columnData, rowStart } = column.pages[column.index];
+            const value = columnData[i - rowStart];
+            if (value !== null && typeof value !== 'bigint') throw new Error('Expected INT64 millisecond timestamp');
+            Object.defineProperty(record, column.name, {
+              value: value === null || isInfiniteTimestamp(value) ? value : value * 1000n, enumerable: true,
+            });
+          }
+          yield record;
+        }
+        remaining -= take;
+      }
+      if (remaining || (normal && !(await normal.next()).done)) throw new Error('Parquet row count mismatch');
+    } finally { await normal?.return?.(); }
+  }
+  return { fields, rows: records() };
 }
 
 function visible(record: Record<string, unknown>, snapshot: Element | undefined, snapshotId: number) {
@@ -242,15 +313,16 @@ function promote(type: DataType, field: Element, value: unknown) {
 
 export interface DecodedRow { row: Row; position: number; rowId?: number }
 
-export async function decodeData(bytes: Uint8Array, columns: Column[], snapshotId: number,
-  mapping?: Record<string, number>, partialMax?: number | null): Promise<DecodedRow[]> {
+export async function* streamData(file: RangeFile, columns: Column[], snapshotId: number,
+  mapping?: Record<string, number>, partialMax?: number | null, options: ReaderOptions = {}): AsyncGenerator<DecodedRow> {
   const ids = columns.map(column => column.id);
-  const { fields, rows } = await readFields(bytes, [...ids, ROW_ID, SNAPSHOT_ID], mapping);
+  const { fields, rows } = await readFields(file, [...ids, ROW_ID, SNAPSHOT_ID], options, mapping);
   const rowId = fields.get(ROW_ID);
   const snapshot = fields.get(SNAPSHOT_ID);
   if (!snapshot && partialMax != null && partialMax > snapshotId) throw new Error('Missing partial file snapshot IDs');
-  const result: DecodedRow[] = [];
-  for (const [position, record] of rows.entries()) {
+  let position = -1;
+  for await (const record of rows) {
+    position++;
     if (!visible(record, snapshot, snapshotId)) continue;
     const row: Row = Object.fromEntries(columns.map(column => {
       const field = fields.get(column.id);
@@ -258,17 +330,31 @@ export async function decodeData(bytes: Uint8Array, columns: Column[], snapshotI
       if (value === null && !column.nullable) throw new Error(`Unexpected null for ${column.name}`);
       return [column.name, value];
     }));
-    result.push({ row, position, ...(rowId && { rowId: identifier(record[rowId.name], 'row id') }) });
+    yield { row, position, ...(rowId && { rowId: identifier(record[rowId.name], 'row id') }) };
   }
+}
+
+export async function decodeData(bytes: Uint8Array, columns: Column[], snapshotId: number,
+  mapping?: Record<string, number>, partialMax?: number | null): Promise<DecodedRow[]> {
+  const result: DecodedRow[] = [];
+  for await (const row of streamData(memoryFile(bytes), columns, snapshotId, mapping, partialMax)) result.push(row);
   return result;
 }
 
-export async function decodeDeletes(bytes: Uint8Array, snapshotId: number, partialMax?: number | null): Promise<number[]> {
-  const { fields, rows } = await readFields(bytes, [POSITION, SNAPSHOT_ID]);
+export async function* streamDeletes(file: RangeFile, snapshotId: number, partialMax?: number | null,
+  options: ReaderOptions = {}) {
+  const { fields, rows } = await readFields(file, [POSITION, SNAPSHOT_ID], options);
   const pos = fields.get(POSITION);
   if (!pos || !fields.has(FILE_PATH)) throw new Error('Invalid DuckLake positional delete file');
   const snapshot = fields.get(SNAPSHOT_ID);
   if (!snapshot && partialMax != null && partialMax > snapshotId) throw new Error('Missing partial file snapshot IDs');
-  return rows.filter(record => visible(record, snapshot, snapshotId))
-    .map(record => identifier(record[pos.name], 'delete position'));
+  for await (const record of rows) {
+    if (visible(record, snapshot, snapshotId)) yield identifier(record[pos.name], 'delete position');
+  }
+}
+
+export async function decodeDeletes(bytes: Uint8Array, snapshotId: number, partialMax?: number | null): Promise<number[]> {
+  const result: number[] = [];
+  for await (const pos of streamDeletes(memoryFile(bytes), snapshotId, partialMax)) result.push(pos);
+  return result;
 }

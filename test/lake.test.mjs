@@ -162,7 +162,7 @@ test('position deletes accumulate, update retains row IDs and historical files r
 test('partition evolution, typed file pruning, projection and streaming limits', async t => {
   const reads = [];
   class CountingStore extends LocalFileStore {
-    async read(path) { reads.push(path); return super.read(path); }
+    async openRangeSource(path, options) { reads.push(path); return super.openRangeSource(path, options); }
   }
   const { lake, path } = await fixture(t, { storage: new CountingStore() });
   await lake.createTable('orders', columns, { partitionBy: ['name'] });
@@ -336,4 +336,73 @@ test('a required commit message is enforced atomically, including staged files',
   assert.deepEqual((await readdir(directory, { recursive: true })).filter(name => name.endsWith('.parquet')), []);
   assert.equal((await lake.currentSnapshot()).id, 1);
   assert.equal((await lake.append('orders', rows, { message: 'Load orders' })).id, 2);
+});
+
+test('calendar keys share a timestamp, survive renames and move rows across partitions', async t => {
+  const { lake } = await fixture(t);
+  const keys = ['year', 'month', 'day', 'hour'].map(transform => ({ column: 'ts', transform }));
+  await lake.createTable('events', [...columns, { name: 'ts', type: 'timestamptz' }],
+    { partitionBy: ['name', ...keys] });
+  const before = await lake.append('events', [
+    { id: 1, name: 'east', ts: '2024-03-01 00:30:00+01' },
+    { id: 2, name: 'east', ts: '2024-02-29 23:58:43Z' },
+    { id: 3, name: 'west', ts: null },
+  ]);
+  const files = await lake.planFiles('events');
+  assert.deepEqual(files.map(f => f.partitionValues), [
+    ['east', '2024', '2', '29', '23'], ['west', null, null, null, null],
+  ]);
+  assert.match(files[0].path, /name=east\/year=2024\/month=2\/day=29\/hour=23\//);
+  await lake.renameColumn('events', 'ts', 'created');
+  await lake.update('events', r => r.id === 1, () => ({ created: '2024-03-01 00:00:00Z' }));
+  const changed = await lake.planFiles('events', { where: { created: '2024-03-01 00:00:00Z' } });
+  assert.deepEqual(changed.map(f => f.partitionValues), [['east', '2024', '3', '1', '0']]);
+  const history = await lake.read('events', { snapshot: before.id, columns: ['id'], where: { ts: '2024-02-29 23:30:00Z' } });
+  assert.deepEqual(history, [{ id: 1 }]);
+  assert.deepEqual(await lake.read('events', { columns: ['id'], where: { created: '2024-03-01 00:00:00Z' } }), [{ id: 1 }]);
+});
+
+test('nanosecond calendar dates match DuckDB rounding while hours retain the original instant', async t => {
+  const { lake } = await fixture(t);
+  const keys = ['year', 'month', 'day', 'hour', 'epoch_day'].map(transform => ({ column: 'ts', transform }));
+  await lake.createTable('events', [{ name: 'ts', type: 'timestamp_ns' }], { partitionBy: keys });
+  await lake.append('events', [{ ts: -500n }, { ts: -499n }, { ts: -1n }, { ts: 86_399_999_999_500n }]);
+  const files = await lake.planFiles('events');
+  assert.deepEqual(files.map(f => f.partitionValues), [
+    ['1969', '12', '31', '23', '-1'],
+    ['1970', '1', '1', '23', '-1'],
+    ['1970', '1', '2', '23', '0'],
+  ]);
+  assert.equal(files[1].recordCount, 2);
+});
+
+test('DuckLake 1.1 epoch keys floor negative nanoseconds, keep infinities and support partition evolution', async t => {
+  const { lake } = await fixture(t);
+  await lake.createTable('events', [{ name: 'ts', type: 'timestamp_ns' }]);
+  const original = await lake.append('events', [{ ts: 1n }]);
+  const keys = ['epoch_year', 'epoch_month', 'epoch_day', 'epoch_hour'].map(transform => ({ column: 'ts', transform }));
+  await lake.setPartitioning('events', keys);
+  await lake.append('events', [{ ts: -1n }, { ts: -3_600_000_000_000n }, { ts: 0n },
+    { ts: '2024-02-01 01:20:02' }, { ts: null }, { ts: 'infinity' }, { ts: '-infinity' }]);
+  const files = await lake.planFiles('events');
+  assert.deepEqual(files.map(f => f.partitionValues), [[], ['-1', '-1', '-1', '-1'], ['0', '0', '0', '0'],
+    ['54', '649', '19754', '474097'], [null, null, null, null]]);
+  assert.equal(files[1].recordCount, 2);
+  assert.equal(files[4].recordCount, 3);
+  assert.deepEqual(await lake.read('events', { snapshot: original.id }), [{ ts: 1n }]);
+  assert.deepEqual((await lake.getTable('events')).transforms, keys.map(k => k.transform));
+});
+
+test('date keys validate input types and reject repeated pairs atomically', async t => {
+  const { lake } = await fixture(t);
+  await lake.createTable('events', [{ name: 'd', type: 'date' }, { name: 'n', type: 'int32' }],
+    { partitionBy: [{ column: 'd', transform: 'month' }, { column: 'd', transform: 'epoch_hour' }] });
+  const base = await lake.append('events', [{ d: '1969-12-31', n: 3 }]);
+  assert.deepEqual((await lake.planFiles('events'))[0].partitionValues, ['12', '-24']);
+  for (const keys of [
+    [{ column: 'd', transform: 'hour' }], [{ column: 'n', transform: 'month' }], [{ column: 'd', transform: 'unknown' }],
+    [{ column: 'D', transform: 'day' }, { column: 'd', transform: 'day' }], ['n', { column: 'N', transform: 'identity' }],
+  ]) await assert.rejects(lake.setPartitioning('events', keys), /partition/i);
+  assert.equal((await lake.currentSnapshot()).id, base.id);
+  assert.deepEqual((await lake.getTable('events')).transforms, ['month', 'epoch_hour']);
 });

@@ -3,7 +3,8 @@ import { checkName, fold, lookup, quote, schema, schemas, splitName, table, tabl
 import type { Commit } from './snapshots.js';
 import { defaultStats } from './stats.js';
 import { directoryName } from './storage.js';
-import type { ColumnDefinition } from './types.js';
+import { validatePartition } from './partition.js';
+import type { ColumnDefinition, PartitionKey } from './types.js';
 import { formatLiteral, normalizeValue, validateType, type Column, type DataType, type Value } from './values.js';
 
 function unique(names: readonly string[], name: string) {
@@ -75,7 +76,7 @@ async function available(tx: Commit, namespace: string, name: string) {
 }
 
 export async function createTable(tx: Commit, qualified: string, input: readonly ColumnDefinition[],
-  partitionBy: readonly string[] = []) {
+  partitionBy: readonly PartitionKey[] = []) {
   const { schema: namespace, name } = splitName(qualified);
   const entry = await available(tx, namespace, name);
   if (!input.length) throw new Error('Expected at least one column');
@@ -92,21 +93,25 @@ export async function createTable(tx: Commit, qualified: string, input: readonly
   tx.changeSchema('created_table:' + [...entry.name.split('.'), name].map(quote).join('.'), tableId);
 }
 
-async function insertPartition(tx: Commit, id: number, columns: Column[], names: readonly string[]) {
+async function insertPartition(tx: Commit, id: number, columns: Column[], keys: readonly PartitionKey[]) {
   const partition = tx.catalogId();
   await tx.sql.run('INSERT INTO ducklake_partition_info (partition_id, table_id, begin_snapshot) VALUES (?, ?, ?)',
     partition, id, tx.id);
-  for (const [index, name] of names.entries()) {
-    unique(names.slice(0, index), name);
-    const col = lookup(columns, name, 'Column');
-    if (col.type === 'null') throw new Error('Cannot partition by a null column');
+  const seen = new Set<string>();
+  for (const [index, key] of keys.entries()) {
+    const { column, transform } = typeof key === 'string' ? { column: key, transform: 'identity' } : key;
+    const col = lookup(columns, checkName(column), 'Column');
+    validatePartition(col.type, transform);
+    const pair = col.id + ':' + transform;
+    if (seen.has(pair)) throw new Error('Duplicate partition key: ' + column + ' (' + transform + ')');
+    seen.add(pair);
     await tx.sql.run(`INSERT INTO ducklake_partition_column
-      (partition_id, table_id, partition_key_index, column_id, transform) VALUES (?, ?, ?, ?, 'identity')`,
-      partition, id, index, col.id);
+      (partition_id, table_id, partition_key_index, column_id, transform) VALUES (?, ?, ?, ?, ?)`,
+      partition, id, index, col.id, transform);
   }
 }
 
-export async function setPartitioning(tx: Commit, name: string, keys: readonly string[]) {
+export async function setPartitioning(tx: Commit, name: string, keys: readonly PartitionKey[]) {
   const { id, columns } = await table(tx, name);
   await tx.sql.run('UPDATE ducklake_partition_info SET end_snapshot = ? WHERE table_id = ? AND end_snapshot IS NULL',
     tx.id, id);

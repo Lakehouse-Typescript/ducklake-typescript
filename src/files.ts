@@ -1,22 +1,22 @@
 import { resolve } from 'node:path';
 import { readParquetLayout } from 'parquet-typescript';
 import type { parquetTypes } from 'parquet-typescript/internal';
-import { lookup, tableStats } from './catalog.js';
-import { decodeData, statistics, type EncodedFile } from './parquet.js';
-import { plan } from './scan.js';
+import { lookup, table, tableStats, visible } from './catalog.js';
+import { columnStatistics, streamData, type FileSummary } from './parquet.js';
 import type { Commit } from './snapshots.js';
 import { writeStats } from './stats.js';
-import type { TableStats, Table } from './types.js';
+import { childPath, openFile } from './storage.js';
+import type { AddFilesOptions, TableStats, Table } from './types.js';
 import type { DataType } from './values.js';
 
 export async function register(tx: Commit, entry: Table, stats: TableStats,
-  path: string, count: number, data: EncodedFile, keys: (string | null)[], mappingId: number | null = null) {
+  path: string, count: number, data: FileSummary, keys: (string | null)[], mappingId: number | null = null) {
   const fileId = tx.fileId();
   await tx.sql.run(`INSERT INTO ducklake_data_file
     (data_file_id, table_id, begin_snapshot, path, path_is_relative, file_format, record_count,
      file_size_bytes, footer_size, row_id_start, partition_id, row_group_count, mapping_id)
     VALUES (?, ?, ?, ?, ?, 'parquet', ?, ?, ?, ?, ?, ?, ?)`,
-    fileId, entry.id, tx.id, path, mappingId === null, count, data.bytes.length,
+    fileId, entry.id, tx.id, path, mappingId === null, count, data.sizeBytes,
     data.footerSize, stats.nextRowId, entry.partitionId, data.rowGroupCount, mappingId);
   for (const [index, value] of keys.entries()) {
     await tx.sql.run(`INSERT INTO ducklake_file_partition_value
@@ -28,7 +28,7 @@ export async function register(tx: Commit, entry: Table, stats: TableStats,
   }
   stats.recordCount += count;
   stats.nextRowId += count;
-  stats.fileSizeBytes += data.bytes.length;
+  stats.fileSizeBytes += data.sizeBytes;
   if (!Object.values(stats).every(Number.isSafeInteger)) throw new RangeError('Table counter exceeds safe integer range');
 }
 
@@ -57,20 +57,26 @@ function sourceType(field: parquetTypes.SchemaElement): string | undefined {
 }
 
 /** Register existing immutable Parquet objects. Never add them to the rollback cleanup list. */
-export async function addFiles(tx: Commit, name: string, paths: readonly string[]) {
+export async function addFiles(tx: Commit, name: string, paths: readonly string[],
+  { signal, readLimits }: Pick<AddFilesOptions, 'signal' | 'readLimits'>) {
+  signal?.throwIfAborted();
   if (!Array.isArray(paths)) throw new TypeError('Expected an array of Parquet paths');
-  const { entry, files } = await plan(tx, name, {}, false);
+  const entry = await table(tx, name);
   if (entry.partitionId !== null) throw new Error('File registration requires an unpartitioned table');
   if (!paths.length) return;
   const stats = await tableStats(tx, entry.id);
-  const registered = new Set(files.map(file => file.path));
+  // Duplicate detection only needs visible paths, even for tables with many inlined deletes.
+  const files = await tx.sql.all<{ path: string; path_is_relative: boolean }>(
+    `SELECT path, path_is_relative FROM ducklake_data_file WHERE table_id = ? AND ${visible}`, entry.id, tx.id, tx.id);
+  const registered = new Set(files.map(file => childPath(entry.path, file.path, file.path_is_relative)));
   for (const input of paths) {
     if (typeof input !== 'string' || !input || input.includes('\0')) throw new Error('Invalid Parquet path');
     const path = /^[a-z][a-z\d+.-]*:\/\//i.test(input) ? input : resolve(input);
     if (registered.has(path)) throw new Error('File is already registered: ' + path);
     registered.add(path);
-    const bytes = await tx.storage.read(path);
-    const { tree, metadata } = await readParquetLayout(bytes);
+    await using opened = await openFile(tx.storage, path, undefined, signal);
+    const layout = await readParquetLayout(opened.file, { signal, readLimits });
+    const { tree, metadata } = layout;
     const mapping = Object.create(null) as Record<string, number>;
     const found = new Set<number>();
     const mappingId = tx.fileId();
@@ -89,13 +95,20 @@ export async function addFiles(tx: Commit, name: string, paths: readonly string[
         mappingId, index, element.name, column.id, false);
     }
     if (found.size !== entry.columns.length) throw new Error('Missing Parquet columns');
-    const rows = await decodeData(bytes, entry.columns, tx.id, mapping);
-    if (BigInt(rows.length) !== metadata.num_rows || !rows.length) throw new Error('Invalid Parquet row count');
-    await register(tx, entry, stats, path, rows.length, {
-      bytes, footerSize: metadata.metadata_length, rowGroupCount: metadata.row_groups.length,
-      stats: entry.columns.map(column => statistics(column, rows.map(({ row }) => row[column.name]))),
+    const columns = entry.columns.map(columnStatistics);
+    const rows = streamData(opened.file, entry.columns, tx.id, mapping, null, { layout, signal, readLimits });
+    let count = 0;
+    for await (const { row } of rows) {
+      for (let i = 0; i < columns.length; i++) columns[i].add(row[entry.columns[i].name]);
+      count++;
+    }
+    if (BigInt(count) !== metadata.num_rows || !count) throw new Error('Invalid Parquet row count');
+    await register(tx, entry, stats, path, count, {
+      sizeBytes: opened.file.size, footerSize: metadata.metadata_length, rowGroupCount: metadata.row_groups.length,
+      stats: columns.map(column => column.finish()),
     }, [], mappingId);
   }
+  signal?.throwIfAborted();
   await saveStats(tx, entry.id, stats);
   tx.changes.add('inserted_into_table:' + entry.id);
 }

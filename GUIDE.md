@@ -36,11 +36,49 @@ try {
 }
 ```
 
-The default `LocalFileStore` reads and writes local files. Supply a `FileStore`
-with asynchronous `read(path)`, `write(path, bytes)` and `remove(path)` methods to
-use object storage. Methods receive full paths, including the URI scheme.
-Writes create immutable objects and become readable before they resolve.
+The default `LocalFileStore` reads file ranges through an open file handle.
 Open catalogs from trusted sources because their metadata selects the file paths.
+
+## Object storage
+
+Use `ObjectFileStore` with a bucket or prefix and a matching storage operator.
+For S3, install `opendal-typescript` and `@aws-sdk/client-s3`, then configure
+your usual AWS credentials. This example opens an existing catalog whose
+data path is under `s3://warehouse/`.
+
+```ts
+import { Operator } from 'opendal-typescript';
+import { DuckLake, ObjectFileStore } from 'ducklake-typescript';
+
+const bucket = Operator.fromUri('s3://warehouse/', { region: 'eu-west-1' });
+try {
+  const storage = new ObjectFileStore('s3://warehouse/', bucket);
+  const lake = await DuckLake.open({ catalog: 'shop.sqlite', storage, readOnly: true });
+  try {
+    for await (const row of lake.scan('orders', { columns: ['id'], limit: 10 })) {
+      console.log(row.id);
+    }
+  } finally {
+    await lake.close();
+  }
+} finally {
+  await bucket.close();
+}
+```
+
+To create a lake, use `{ catalog: 'new.sqlite', dataPath: 's3://warehouse/shop/', storage }`.
+The operator receives keys relative to the configured root. Writes use
+`ifNotExists` to create immutable objects.
+
+Custom `FileStore` methods receive full paths, including the URI scheme.
+Provide `read(path)`, `write(path, bytes)` and `remove(path)`. A write creates
+a new object and resolves once it is readable. For selective reads, implement
+`openRangeSource(path, { signal })` returning a pinned object with `size`,
+`readRange(offset, length, signal)` and optional `close()`. Immutable stores
+can also implement `readRange(path, offset, length, signal)` directly for
+files whose size is in the catalog. Each range returns the requested byte
+count. For new imports, `openRangeSource` supplies the size and supports
+streaming validation. Other stores load each new object once through `read`.
 
 ## Read and write
 
@@ -49,12 +87,12 @@ to address a schema or nested schema. Match row object keys to the column names.
 
 | Operation | Behavior |
 | --- | --- |
-| `listSchemas()`, `listTables(schema)`, `getTable(name)` | Inspect schemas, paths, column IDs, literal defaults and identity partition keys. |
+| `listSchemas()`, `listTables(schema)`, `getTable(name)` | Inspect schemas, paths, column IDs, literal defaults and partition transforms. |
 | `createSchema`, `dropSchema`, `createTable`, `renameTable`, `dropTable` | Version catalog objects. Drop an empty schema after its contents. |
 | `addColumn`, `renameColumn`, `dropColumn`, `setDefault`, `promoteColumn` | Evolve the schema by field ID. Initial defaults fill older files. Current defaults apply to new rows. Promote a null column to a scalar, widen integers within the same sign or widen float32 to float64. |
-| `setPartitioning(name, keys)` | Group future writes by identity keys. Use an empty array for unpartitioned writes. |
+| `setPartitioning(name, keys)` | Group future writes by column or calendar keys. Use an empty array for unpartitioned writes. |
 | `append(name, rows)` | Write one Parquet file per partition in this batch. Pass `{ inline: true }` to store a small batch directly in SQL. |
-| `addFiles(name, paths)` | Register existing immutable Parquet files in an unpartitioned table. The importer validates all rows and matches the full set of scalar fields by name and type. Keep registered files available at the same paths. |
+| `addFiles(name, paths, options)` | [Register Parquet files](#register-parquet-files) in an unpartitioned table. Pass `readLimits` and `signal` to control validation. |
 | `delete(name, predicate)`, `update(name, predicate, patch)` | Use synchronous callbacks. Return a boolean from the predicate and a partial row from the patch. Updates preserve logical row IDs. |
 | `read(name, options)`, `scan(name, options)` | Return an array or an async iterator. Both accept `snapshot`, `columns`, `limit` and `where`. Equality objects combine keys with AND and prune files using typed statistics. A predicate evaluates each row. |
 | `planFiles(name, options)` | List candidate Parquet files with partition values, row group counts, position deletes and mappings. Use `read` or `scan` to include the rows stored in SQL. |
@@ -63,9 +101,78 @@ to address a schema or nested schema. Match row object keys to the column names.
 
 Pass `{ snapshot: id }` or `{ snapshot: date }` for time travel on reads and
 catalog listings. A date selects the last commit at or before that instant.
-A scan pins its metadata on the first iteration and loads one Parquet file at a
-time. Inline batches are materialized during planning. Choose batch sizes that
-fit in memory. Row order follows the file plan and can change with updates.
+
+## Register Parquet files
+
+Use `addFiles` to register existing immutable files in one snapshot. The
+importer matches scalar fields by name and type, validates every row and
+computes column statistics as it reads. Local files and stores with
+`openRangeSource` stream one row group at a time. Keep the files available
+at their original paths so earlier snapshots can read them too.
+
+```ts
+await lake.addFiles('orders', ['january.parquet', 'february.parquet'], {
+  readLimits: { rowGroupBytes: 64 * 1024 * 1024 },
+  signal: AbortSignal.timeout(30_000),
+});
+```
+
+The byte limit applies to each row group's declared uncompressed columns.
+Choose a limit that also leaves memory for the footer, buffers and decoded
+values. Cancellation rolls back the entire registration and preserves the
+original files.
+
+## Streaming scans
+
+`scan` pins the snapshot on the first iteration. A range-backed scan reads
+the Parquet footer, requested columns, equality filter keys and any internal
+fields needed for snapshot visibility and row IDs. A callback predicate
+receives the full row. Limits count visible matches after position deletes
+and filtering. Ending the loop, reaching the limit or aborting the supplied
+`signal` releases open readers. Row order follows the file plan and can
+change with updates.
+
+```ts
+for await (const row of lake.scan('orders', {
+  columns: ['id', 'amount'],
+  where: { city: 'Oslo' },
+  readLimits: { rowGroupBytes: 64 * 1024 * 1024 },
+  signal: AbortSignal.timeout(30_000),
+})) {
+  console.log(row);
+}
+```
+
+The scanner decodes one projected row group per active data or delete
+reader and fetches SQL rows and inline delete positions in batches of 512.
+It keeps the file plan and footer metadata in memory. The explicit
+`planFiles` result includes every inline delete position. Set `rowGroupBytes`
+to cap the declared uncompressed bytes of selected columns per group.
+Decoded JavaScript values and reader buffers use additional memory.
+`read` collects the returned rows in an array.
+
+## Calendar partitions
+
+Use a column name for an identity key. To group events by year and month, use
+the same timestamp twice with different transforms. Both `createTable` and
+`setPartitioning` accept these keys, and earlier snapshots retain their layout.
+
+```ts
+await lake.setPartitioning('events', [
+  'region',
+  { column: 'created', transform: 'year' },
+  { column: 'created', transform: 'month' },
+]);
+```
+
+The [DuckLake transforms](https://ducklake.select/docs/stable/specification/tables/ducklake_partition_column)
+`year`, `month`, `day` and `hour` extract calendar components. Use
+`epoch_year`, `epoch_month`, `epoch_day` or `epoch_hour` for a single continuous
+key measured from January 1970. Dates support the calendar keys through day
+and all four epoch keys. For `timestamptz_ns`, choose an epoch key.
+Zoned timestamps use UTC. For `timestamp_ns`, year, month and day use DuckDB’s
+microsecond rounding. Hour and epoch keys retain nanosecond precision.
+Null and infinite dates share the null partition.
 
 ## Transactions
 
@@ -87,7 +194,7 @@ their referenced files.
 ## Values and compatibility
 
 The implemented subset covers unencrypted DuckLake 1.1 catalogs, flat scalar
-columns, literal defaults, identity partition writes, SQL inlining, Parquet
+columns, literal defaults, identity and calendar partition writes, SQL inlining, Parquet
 data, Parquet position deletes and inlined deletes. The package includes
 the [29 catalog table definitions](https://ducklake.select/docs/stable/specification/tables/overview).
 DuckDB serves as a development reference. Applications can use DuckDB’s DuckLake

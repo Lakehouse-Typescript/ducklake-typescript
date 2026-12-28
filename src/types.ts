@@ -1,3 +1,4 @@
+import type { ParquetReadLimits } from 'parquet-typescript';
 import type { SqlCatalog } from './sql.js';
 import type { FileStore } from './storage.js';
 import type { Column, DataType, Row, Value } from './values.js';
@@ -61,8 +62,12 @@ export interface AppendOptions extends CommitOptions {
   inline?: boolean;
 }
 
+export type PartitionTransform = 'identity' | 'year' | 'month' | 'day' | 'hour'
+  | 'epoch_year' | 'epoch_month' | 'epoch_day' | 'epoch_hour';
+export type PartitionKey = string | { column: string; transform: PartitionTransform };
+
 export interface CreateTableOptions extends CommitOptions {
-  partitionBy?: readonly string[];
+  partitionBy?: readonly PartitionKey[];
 }
 
 export interface AtSnapshot {
@@ -72,7 +77,18 @@ export interface AtSnapshot {
 
 export type Predicate = (row: Readonly<Row>) => boolean;
 
+export interface ScanReadLimits extends ParquetReadLimits { rowGroupBytes?: number }
+
+export interface AddFilesOptions extends CommitOptions {
+  signal?: AbortSignal;
+  /** Apply the scan limits while validating all columns of each file. */
+  readLimits?: ScanReadLimits;
+}
+
 export interface ReadOptions extends AtSnapshot {
+  signal?: AbortSignal;
+  /** Limits for one Parquet reader and its projected row groups. */
+  readLimits?: ScanReadLimits;
   columns?: readonly string[];
   /** Equality filters are combined with AND and support file-level pruning. */
   where?: Readonly<Row> | Predicate;
