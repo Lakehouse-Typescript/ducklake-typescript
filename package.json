@@ -2,6 +2,14 @@
   "name": "ducklake-typescript",
   "version": "0.1.0",
   "description": "Read and write DuckLake tables in TypeScript with SQL catalogs, Parquet files and snapshot transactions.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/ducklake-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/ducklake-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/ducklake-typescript/issues"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "engines": { "node": ">=22.18" },
@@ -12,7 +20,7 @@
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./package.json": "./package.json"
   },
-  "files": ["dist", "examples", "README.md", "GUIDE.md", "LICENSE"],
+  "files": ["dist", "examples", "README.md", "FEATURES.md", "GUIDE.md", "LICENSE"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
