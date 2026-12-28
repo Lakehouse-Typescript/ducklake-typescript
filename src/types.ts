@@ -1,0 +1,106 @@
+import type { SqlCatalog } from './sql.js';
+import type { FileStore } from './storage.js';
+import type { Column, DataType, Row, Value } from './values.js';
+
+export interface OpenOptions {
+  /** A SQLite filename or a catalog adapter. The lake owns the adapter until close(). */
+  catalog: string | SqlCatalog;
+  /** Defaults to <catalog>.files/ for a new SQLite catalog. */
+  dataPath?: string;
+  storage?: FileStore;
+  /** Set to false to require an initialized catalog. */
+  create?: boolean;
+  readOnly?: boolean;
+}
+
+export interface Snapshot {
+  id: number;
+  time: Date;
+  schemaVersion: number;
+  nextCatalogId: number;
+  nextFileId: number;
+  changes: string;
+  author: string | null;
+  message: string | null;
+  extraInfo: string | null;
+}
+
+export interface CommitOptions {
+  expectedSnapshot?: number;
+  author?: string;
+  message?: string;
+  extraInfo?: string;
+}
+
+export interface ColumnDefinition {
+  name: string;
+  type: DataType;
+  nullable?: boolean;
+  default?: Value;
+}
+
+export interface Schema {
+  id: number;
+  name: string;
+  path: string;
+}
+
+export interface Table {
+  id: number;
+  schema: string;
+  name: string;
+  path: string;
+  columns: Column[];
+  partitionBy: string[];
+  partitionId: number | null;
+  transforms: string[];
+}
+
+export interface AppendOptions extends CommitOptions {
+  /** Store this batch in the SQL catalog, useful for small inserts. */
+  inline?: boolean;
+}
+
+export interface CreateTableOptions extends CommitOptions {
+  partitionBy?: readonly string[];
+}
+
+export interface AtSnapshot {
+  /** An exact snapshot id or the last commit at or before a time. */
+  snapshot?: number | Date;
+}
+
+export type Predicate = (row: Readonly<Row>) => boolean;
+
+export interface ReadOptions extends AtSnapshot {
+  columns?: readonly string[];
+  /** Equality filters are combined with AND and support file-level pruning. */
+  where?: Readonly<Row> | Predicate;
+  limit?: number;
+}
+
+export interface ParquetFile {
+  id: number;
+  path: string;
+  sizeBytes: number;
+  footerSize: number | null;
+  rowGroupCount: number | null;
+  partialMax: number | null;
+}
+
+export interface DataFile extends ParquetFile {
+  recordCount: number;
+  partitionId: number | null;
+  partitionValues: (string | null)[];
+  rowIdStart: number | null;
+  beginSnapshot: number;
+  deleteFile: (ParquetFile & { deleteCount: number }) | null;
+  inlineDeletes: number[];
+  mapping?: Record<string, number>;
+}
+
+export interface TableStats {
+  recordCount: number;
+  nextRowId: number;
+  fileSizeBytes: number;
+}

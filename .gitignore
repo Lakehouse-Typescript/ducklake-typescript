@@ -1,0 +1,7 @@
+node_modules/
+dist/
+coverage/
+*.tgz
+*.sqlite
+*.sqlite-*
+*.sqlite.files/
