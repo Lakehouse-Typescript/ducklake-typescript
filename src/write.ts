@@ -8,7 +8,7 @@ import { register, saveStats } from './files.js';
 import { childPath } from './storage.js';
 import type { DataFile, Predicate, Table } from './types.js';
 import { partitionKeys } from './partition.js';
-import { copyRow, normalizeValue, type Row } from './values.js';
+import { callWithRow, copyRow, normalizeValue, type Row } from './values.js';
 
 function normalize(entry: Table, input: Row) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected a row object');
@@ -90,10 +90,11 @@ export async function modify(tx: Commit, name: string, predicate: Predicate, upd
   const ids: number[] = [];
   function replace(row: Row, id: number) {
     if (!update) return;
-    const patch = update(row);
-    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || 'then' in patch && typeof patch.then === 'function') {
-      throw new Error('An update must return a row or partial row');
-    }
+    const expected = 'An update must return a row or partial row';
+    const patch = callWithRow(update, row, expected);
+    if (!patch || typeof patch !== 'object') throw new TypeError(expected);
+    const prototype = Object.getPrototypeOf(patch);
+    if (prototype !== Object.prototype && prototype !== null) throw new TypeError(expected);
     replacements.push(copyRow(row, patch));
     ids.push(id);
   }

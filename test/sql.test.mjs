@@ -146,6 +146,28 @@ async function postgresPool(t) {
 }
 
 if (process.env.DUCKLAKE_TEST_POSTGRES) {
+  test('PostgreSQL widens short FLOAT bounds on Parquet files and table statistics', async t => {
+    const { DuckLake } = await import('../dist/index.js');
+    const pool = await postgresPool(t);
+    const directory = await mkdtemp(join(tmpdir(), 'ducklake-pg-float-'));
+    t.after(() => rm(directory, { recursive: true }));
+    const lake = await DuckLake.open({ catalog: new PostgreSQLCatalog(pool), dataPath: directory });
+    try {
+      await lake.createTable('samples', [{ name: 'value', type: 'float32' }]);
+      await lake.append('samples', [{ value: 0.1 }]);
+      for (const stats of ['file', 'table']) {
+        await pool.query(`UPDATE ducklake_${stats}_column_stats SET min_value = '0.1', max_value = '0.1'`);
+      }
+      await lake.promoteColumn('samples', 'value', 'float64');
+      const value = Math.fround(0.1);
+      assert.deepEqual(await lake.read('samples', { where: { value } }), [{ value }]);
+      for (const stats of ['file', 'table']) {
+        const result = await pool.query(`SELECT min_value, max_value FROM ducklake_${stats}_column_stats`);
+        assert.deepEqual(result.rows, [{ min_value: String(value), max_value: String(value) }]);
+      }
+    } finally { await lake.close(); }
+  });
+
   test('PostgreSQL initializes and isolates a DuckLake catalog in the current schema', async t => {
     const pool = await postgresPool(t);
     const first = new PostgreSQLCatalog(pool);

@@ -13,6 +13,19 @@ export function copyValue(value: Value): Value {
   return value instanceof Uint8Array ? new Uint8Array(value) : value;
 }
 
+// Keep the decoded row for projection or for merging the explicit patch.
+export function callWithRow<T>(callback: (row: Readonly<Row>) => T, row: Readonly<Row>, expected: string): T {
+  const input = { ...row };
+  for (const key of Object.keys(input)) input[key] = copyValue(input[key]);
+  const result = callback(input);
+  if (result && typeof result === 'object' && 'then' in result && typeof result.then === 'function') {
+    // Observe a rejected promise even though the operation fails synchronously.
+    void Promise.resolve(result).catch(() => {});
+    throw new TypeError(expected + ' synchronously');
+  }
+  return result;
+}
+
 export function copyRow(input: Row, patch?: Row): Row {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected a row object');
   const row: Row = Object.create(null);

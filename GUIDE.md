@@ -102,6 +102,11 @@ to address a schema or nested schema. Match row object keys to the column names.
 Pass `{ snapshot: id }` or `{ snapshot: date }` for time travel on reads and
 catalog listings. A date selects the last commit at or before that instant.
 
+Promoting `float32` to `float64` preserves the original binary values. For
+example, filter for an earlier FLOAT reading with `{ where: { value: Math.fround(0.1) } }`
+and a new DOUBLE reading with `{ where: { value: 0.1 } }`. File and table
+statistics retain the precision of each reading.
+
 ## Register Parquet files
 
 Use `addFiles` to register existing immutable files in one snapshot. The
@@ -188,10 +193,19 @@ Null and infinite dates share the null partition.
 
 ## Transactions
 
+You can reuse option objects, file lists and partition keys as soon as you
+submit a read or write. Each call keeps its own filters, projections, snapshot
+date, read limits and commit details. A streaming `scan` captures these inputs
+on its first iteration. Callbacks run as rows arrive, and an `AbortSignal`
+stays connected for the duration of the operation.
+
 `append` captures the submitted rows and their binary values immediately.
-You can reuse a batch or a byte buffer after the call. Each `update` callback
-can also reuse a buffer. Reads return independent byte arrays for each row,
-including rows that inherit a column default.
+You can reuse a batch or a byte buffer after the call. Predicates and update
+callbacks each receive an independent copy of the original row, including
+its byte arrays. Return a plain object with the fields you want to change.
+For example, `row => ({ amount: row.amount + 1 })` preserves the original
+receipt bytes. Return `{ data: row.data }` to save edits to those bytes.
+Reads return independent byte arrays even for rows that inherit a column default.
 
 Each write returns its committed snapshot. An empty append or a predicate
 matching zero rows returns the current snapshot. Group writes to several

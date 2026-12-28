@@ -22,15 +22,32 @@ function copyColumn({ name, type, nullable, default: value }: ColumnDefinition):
   return { name, type, nullable, default: copyValue(value ?? null) };
 }
 
+function copyRead({ snapshot, where, columns, limit, readLimits, signal }: ReadOptions): ReadOptions {
+  return {
+    snapshot: snapshot instanceof Date ? new Date(snapshot) : snapshot,
+    where: typeof where === 'function' || where === undefined ? where :
+      Object.fromEntries(Object.entries(where).map(([key, value]) => [key, copyValue(value)])),
+    columns: columns?.slice(), limit, readLimits: readLimits && { ...readLimits }, signal,
+  };
+}
+
 class Operations<Result> {
-  constructor(private readonly inspect: Read, private readonly mutate: Write<Result>) {}
+  constructor(private readonly query: Read, private readonly mutate: Write<Result>) {}
 
   // Capture mutable inputs before the catalog queue runs. A throwing getter
-  // must fail the queued operation just like a validation error during a write.
-  private submit<T>(options: CommitOptions, capture: () => T, write: (tx: Commit, input: T) => Promise<void>) {
+  // must fail the queued operation even when the caller catches the error.
+  protected inspect<T>(options: ReadOptions, read: (ctx: Context, input: ReadOptions) => Promise<T>) {
+    let input: ReadOptions;
+    try { input = copyRead(options); }
+    catch (error) { return this.query({}, async () => { throw error; }); }
+    return this.query(input, ctx => read(ctx, input));
+  }
+
+  private submit<T>(capture: () => [CommitOptions, T], write: (tx: Commit, input: T) => Promise<void>) {
+    let options: CommitOptions;
     let input: T;
-    try { input = capture(); }
-    catch (error) { return this.mutate(options, async () => { throw error; }); }
+    try { [options, input] = capture(); }
+    catch (error) { return this.mutate({}, async () => { throw error; }); }
     return this.mutate(options, tx => write(tx, input));
   }
 
@@ -47,11 +64,11 @@ class Operations<Result> {
   }
 
   planFiles(name: string, options: Pick<ReadOptions, 'snapshot' | 'where'> = {}) {
-    return this.inspect(options, async ctx => (await plan(ctx, name, options, false)).files);
+    return this.inspect(options, async (ctx, input) => (await plan(ctx, name, input, false)).files);
   }
 
   read(name: string, options: ReadOptions = {}) {
-    return this.inspect(options, async ctx => collect(await plan(ctx, name, options)));
+    return this.inspect(options, async (ctx, input) => collect(await plan(ctx, name, input)));
   }
 
   createSchema(name: string, options: CommitOptions = {}) {
@@ -63,9 +80,10 @@ class Operations<Result> {
   }
 
   createTable(name: string, columns: readonly ColumnDefinition[], options: CreateTableOptions = {}) {
-    const { partitionBy, ...commit } = options;
-    return this.submit(commit, () => ({ columns: columns.map(copyColumn), partitionBy: structuredClone(partitionBy) }),
-      (tx, input) => ddl.createTable(tx, name, input.columns, input.partitionBy));
+    return this.submit(() => {
+      const { partitionBy, ...commit } = options;
+      return [commit, { columns: columns.map(copyColumn), partitionBy: structuredClone(partitionBy) }];
+    }, (tx, input) => ddl.createTable(tx, name, input.columns, input.partitionBy));
   }
 
   dropTable(name: string, options: CommitOptions = {}) {
@@ -77,7 +95,7 @@ class Operations<Result> {
   }
 
   addColumn(name: string, column: ColumnDefinition, options: CommitOptions = {}) {
-    return this.submit(options, () => copyColumn(column), (tx, input) => ddl.addColumn(tx, name, input));
+    return this.submit(() => [options, copyColumn(column)], (tx, input) => ddl.addColumn(tx, name, input));
   }
 
   renameColumn(name: string, column: string, to: string, options: CommitOptions = {}) {
@@ -89,7 +107,7 @@ class Operations<Result> {
   }
 
   setDefault(name: string, column: string, value: Value, options: CommitOptions = {}) {
-    return this.submit(options, () => copyValue(value), (tx, input) => ddl.alterColumn(tx, name, column, { default: input }));
+    return this.submit(() => [options, copyValue(value)], (tx, input) => ddl.alterColumn(tx, name, column, { default: input }));
   }
 
   promoteColumn(name: string, column: string, type: DataType, options: CommitOptions = {}) {
@@ -97,20 +115,23 @@ class Operations<Result> {
   }
 
   setPartitioning(name: string, keys: readonly PartitionKey[], options: CommitOptions = {}) {
-    return this.mutate(options, tx => ddl.setPartitioning(tx, name, keys));
+    return this.submit(() => [options, structuredClone(keys)], (tx, input) => ddl.setPartitioning(tx, name, input));
   }
 
   append(name: string, rows: readonly Row[], options: AppendOptions = {}) {
-    const { inline, ...commit } = options;
-    return this.submit(commit, () => {
+    return this.submit(() => {
+      const { inline, ...commit } = options;
       if (!Array.isArray(rows)) throw new TypeError('Expected an array of rows');
-      return Array.from(rows, row => copyRow(row));
-    }, (tx, batch) => append(tx, name, batch, inline));
+      return [commit, { inline, batch: Array.from(rows, row => copyRow(row)) }];
+    }, (tx, input) => append(tx, name, input.batch, input.inline));
   }
 
   addFiles(name: string, paths: readonly string[], options: AddFilesOptions = {}) {
-    const { signal, readLimits, ...commit } = options;
-    return this.mutate(commit, tx => addFiles(tx, name, paths, { signal, readLimits }));
+    return this.submit(() => {
+      const { signal, readLimits, ...commit } = options;
+      if (!Array.isArray(paths)) throw new TypeError('Expected an array of Parquet paths');
+      return [commit, { paths: paths.slice(), signal, readLimits: readLimits && { ...readLimits } }];
+    }, (tx, input) => addFiles(tx, name, input.paths, input));
   }
 
   delete(name: string, where: Predicate, options: CommitOptions = {}) {
@@ -144,12 +165,15 @@ async function execute(tx: Commit, work: (session: Transaction) => Promise<void>
       const { id } = await snapshot(tx.sql, at.snapshot);
       return read({ sql: tx.sql, storage: tx.storage, basePath: tx.basePath, id });
     }),
-    (options, change) => enqueue(async () => {
-      if (Object.keys(options).length) {
-        throw new Error('Supply commit options to transaction()');
-      }
-      await change(tx);
-    }),
+    (options, change) => {
+      let hasOptions: boolean;
+      try { hasOptions = Object.keys(options).length > 0; }
+      catch (error) { return enqueue(async () => { throw error; }); }
+      return enqueue(async () => {
+        if (hasOptions) throw new Error('Supply commit options to transaction()');
+        await change(tx);
+      });
+    },
   );
   try {
     await work(session);
@@ -207,10 +231,12 @@ export class DuckLake extends Operations<Snapshot> {
   private async commit(options: CommitOptions, change: (tx: Commit) => Promise<void>) {
     this.checkScope();
     if (this.readOnly) throw new Error('DuckLake catalog is read-only');
+    const { expectedSnapshot, author, message, extraInfo } = options;
+    const submitted = { expectedSnapshot, author, message, extraInfo };
     let tx: Commit | undefined;
     try {
       return await this.sql.transaction('write', async sql => {
-        const current = new Commit(sql, this.storage, this.dataPath, await snapshot(sql), options);
+        const current = new Commit(sql, this.storage, this.dataPath, await snapshot(sql), submitted);
         tx = current;
         await running.run(this.sql, change, current);
         return current.finish();
@@ -245,11 +271,11 @@ export class DuckLake extends Operations<Snapshot> {
 
   /** Pin the metadata plan before starting file I/O. */
   async *scan(name: string, options: ReadOptions = {}) {
-    yield* scanRows(await this.view(options, ctx => plan(ctx, name, options, true, this.sql)));
+    yield* scanRows(await this.inspect(options, (ctx, input) => plan(ctx, name, input, true, this.sql)));
   }
 
   override async read(name: string, options: ReadOptions = {}) {
-    return collect(await this.view(options, ctx => plan(ctx, name, options, true, this.sql)));
+    return collect(await this.inspect(options, (ctx, input) => plan(ctx, name, input, true, this.sql)));
   }
 
   async close() {

@@ -64,6 +64,53 @@ for (const inline of [false, true]) {
     assert.deepEqual((await lake.read('items')).sort(byId), [{ id: 1, data: bytes(1) }, { id: 2, data: bytes(2) }]);
     assert.deepEqual((await lake.read('items', { snapshot: added.id })).map(r => r.data), [bytes(7), bytes(7)]);
   });
+
+  test(mode + ' predicates and patches see independent copies of the original row', async t => {
+    const lake = await open(t);
+    await lake.createTable('items', [id, blob, { name: 'amount', type: 'int32' }]);
+    const original = { id: 1, data: bytes(7), amount: 12 };
+    const first = await lake.append('items', [original], { inline });
+    const select = row => {
+      assert.deepEqual(row, original);
+      row.id = 99;
+      row.data[0] = 88;
+      return true;
+    };
+    assert.deepEqual(await lake.read('items', { where: select }), [original]);
+    const projected = await Array.fromAsync(lake.scan('items', { columns: ['data'], where: select }));
+    assert.deepEqual(projected, [{ data: bytes(7) }]);
+    await lake.update('items', select, row => {
+      assert.deepEqual(row, original);
+      row.data[0] = 22;
+      row.id = 2;
+      return { amount: row.amount + 1 };
+    });
+    assert.deepEqual(await lake.read('items'), [{ ...original, amount: 13 }]);
+    assert.deepEqual(await lake.read('items', { snapshot: first.id }), [original]);
+
+    await lake.update('items', () => true, row => {
+      row.data[0]++;
+      return { data: row.data };
+    });
+    assert.deepEqual(await lake.read('items'), [{ ...original, amount: 13, data: bytes(8) }]);
+  });
+
+  test(mode + ' invalid callbacks roll back every earlier change in the transaction', async t => {
+    const lake = await open(t);
+    await lake.createTable('items', [id, blob]);
+    const first = await lake.append('items', [{ id: 1, data: bytes(7) }], { inline });
+    const fail = async () => { throw new Error('async callback'); };
+    await assert.rejects(lake.read('items', { where: fail }), /boolean/);
+    await assert.rejects(lake.delete('items', fail), /boolean/);
+    for (const patch of [fail, () => new Map([['id', 3]]), () => bytes(3)]) {
+      await assert.rejects(lake.transaction(async tx => {
+        await tx.append('items', [{ id: 2 }], { inline });
+        await tx.update('items', () => true, patch);
+      }), /row or partial row/);
+      assert.deepEqual(await lake.currentSnapshot(), first);
+      assert.deepEqual(await lake.read('items'), [{ id: 1, data: bytes(7) }]);
+    }
+  });
 }
 
 test('queued schema changes retain their submitted binary defaults', async t => {

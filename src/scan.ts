@@ -4,7 +4,7 @@ import type { Context } from './snapshots.js';
 import type { SqlCatalog } from './sql.js';
 import { childPath, openFile, type FileStore } from './storage.js';
 import type { DataFile, Predicate, ReadOptions, Table } from './types.js';
-import { compareValues, copyValue, normalizeValue, parseLiteral, parseStat, type Column, type Row, type Value } from './values.js';
+import { callWithRow, compareValues, copyValue, normalizeValue, parseLiteral, parseStat, type Column, type Row, type Value } from './values.js';
 
 interface FileRow {
   data_file_id: number;
@@ -35,6 +35,7 @@ interface FileRow {
 
 interface Bounds {
   data_file_id: number;
+  source_type?: string | null;
   min_value: string | null;
   max_value: string | null;
   null_count: number | null;
@@ -48,8 +49,12 @@ function excluded({ column, value }: Equality, stats: Bounds) {
   if (stats.value_count === 0) return true;
   if (Number.isNaN(value)) return false;
   try {
-    const min = parseStat(column.type, stats.min_value);
-    const max = parseStat(column.type, stats.max_value);
+    // Older catalogs can retain short FLOAT bounds after widening. Use the
+    // type at file creation, even if the column was renamed in the meantime.
+    if (column.type === 'float64' && stats.source_type !== 'float32' && stats.source_type !== 'float64') return false;
+    const type = column.type === 'float64' && stats.source_type === 'float32' ? 'float32' : column.type;
+    const min = parseStat(type, stats.min_value);
+    const max = parseStat(type, stats.max_value);
     return (min !== null && compareValues(column.type, value, min) < 0)
       || (max !== null && compareValues(column.type, value, max) > 0);
   } catch {
@@ -69,8 +74,14 @@ async function files({ sql, id }: Context, entry: Table, filters: Equality[], de
     entry.id, id, id, entry.id, id, id);
   const skip = new Set<number>();
   for (const filter of filters) {
-    const stats = await sql.all<Bounds>(`SELECT data_file_id, min_value, max_value, null_count, value_count
-      FROM ducklake_file_column_stats WHERE table_id = ? AND column_id = ?`, entry.id, filter.column.id);
+    const stats = await sql.all<Bounds>(filter.column.type === 'float64'
+      ? `SELECT s.data_file_id, s.min_value, s.max_value, s.null_count, s.value_count, c.column_type AS source_type
+         FROM ducklake_file_column_stats s JOIN ducklake_data_file f ON f.data_file_id = s.data_file_id
+         LEFT JOIN ducklake_column c ON c.table_id = s.table_id AND c.column_id = s.column_id
+           AND c.begin_snapshot <= f.begin_snapshot AND (c.end_snapshot IS NULL OR c.end_snapshot > f.begin_snapshot)
+         WHERE s.table_id = ? AND s.column_id = ?`
+      : `SELECT data_file_id, min_value, max_value, null_count, value_count
+         FROM ducklake_file_column_stats WHERE table_id = ? AND column_id = ?`, entry.id, filter.column.id);
     for (const item of stats) if (excluded(filter, item)) skip.add(item.data_file_id);
   }
   const mapped = new Set(rows.map(r => r.mapping_id).filter(id => id !== null));
@@ -235,8 +246,9 @@ async function inlineRows(ctx: Context, entry: Table, catalog?: SqlCatalog) {
 }
 
 export function matches(predicate: Predicate, row: Row): boolean {
-  const result = predicate(row);
-  if (typeof result !== 'boolean') throw new TypeError('A predicate must return a boolean');
+  const expected = 'A predicate must return a boolean';
+  const result = callWithRow(predicate, row, expected);
+  if (typeof result !== 'boolean') throw new TypeError(expected);
   return result;
 }
 
@@ -250,7 +262,7 @@ export async function plan(ctx: Context, name: string, options: ReadOptions, inc
     const column = lookup(entry.columns, key, 'Column');
     return { column, value: normalizeValue(column.type, expected) };
   });
-  const predicate: Predicate = typeof where === 'function' ? where :
+  const predicate: Predicate = typeof where === 'function' ? row => matches(where, row) :
     row => filters.every(({ column, value }) => compareValues(column.type, value, row[column.name]) === 0);
   // A callback may access any field. Equality filters only need their keys and the projection.
   const needed = projection && typeof where !== 'function'
@@ -334,7 +346,7 @@ export async function* scanRows(input: Plan) {
       limit: !input.filtered && limit !== undefined ? limit - count : undefined,
     });
     for await (const { row } of rows) {
-      if (!matches(predicate, row)) continue;
+      if (!predicate(row)) continue;
       yield project(row);
       if (++count === limit) return;
     }
@@ -342,7 +354,7 @@ export async function* scanRows(input: Plan) {
   input.signal?.throwIfAborted();
   for await (const { row } of inline) {
     input.signal?.throwIfAborted();
-    if (!matches(predicate, row)) continue;
+    if (!predicate(row)) continue;
     yield project(row);
     if (++count === limit) return;
   }

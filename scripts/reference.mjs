@@ -169,6 +169,22 @@ async function mixedStorage(catalog) {
   console.log('DuckDB matched all snapshots of the registered Parquet and SQL inline batches.');
 }
 
+async function widenFloat(catalog) {
+  const value = reference('float', catalog);
+  assert.equal(value, Math.fround(0.1));
+  const lake = await DuckLake.open({ catalog });
+  try {
+    await lake.promoteColumn('samples', 'value', 'float64');
+    assert.deepEqual(await lake.read('samples', { where: { value } }), [{ value }]);
+    await lake.append('samples', [{ value: 0.1 }]);
+    for (const n of [value, 0.1]) {
+      assert.deepEqual(await lake.read('samples', { where: { value: n } }), [{ value: n }]);
+    }
+  } finally { await lake.close(); }
+  assert.deepEqual(reference('verify_float', catalog, String(value), '0.1'), [[[value]], [[0.1]]]);
+  console.log('DuckDB and TypeScript distinguished FLOAT and DOUBLE values after promotion.');
+}
+
 async function calendar(catalog) {
   const before = reference('calendar', catalog);
   const lake = await DuckLake.open({ catalog });
@@ -204,6 +220,7 @@ async function calendar(catalog) {
 
 const directory = await mkdtemp(join(tmpdir(), 'ducklake-reference-'));
 try {
+  await widenFloat(join(directory, 'float.sqlite'));
   await calendar(join(directory, 'calendar.sqlite'));
   await roundtrip(join(directory, 'typescript.sqlite'));
   await partitioned(join(directory, 'partitioned.sqlite'));

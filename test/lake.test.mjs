@@ -124,6 +124,43 @@ test('different initial and current defaults, promotions and reused names preser
   await assert.rejects(lake.addColumn('orders', { name: 'required', type: 'int32', nullable: false }), /default/);
 });
 
+test('FLOAT promotion preserves exact file and table bounds through renames and mixed precision writes', async t => {
+  const { lake, path } = await fixture(t);
+  await lake.createTable('measurements', [{ name: 'reading', type: 'float32' }]);
+  await lake.append('measurements', [{ reading: -0.1 }]);
+  const before = await lake.append('measurements', [{ reading: 0.1 }]);
+  const value = Math.fround(0.1);
+  const raw = new DatabaseSync(path);
+  try {
+    // DuckDB writes the shortest decimal that round-trips at the source precision.
+    raw.exec(`UPDATE ducklake_file_column_stats SET
+      min_value = CASE WHEN data_file_id = 0 THEN '-0.1' ELSE '0.1' END,
+      max_value = CASE WHEN data_file_id = 0 THEN '-0.1' ELSE '0.1' END;
+      UPDATE ducklake_table_column_stats SET min_value = '-0.1', max_value = '0.1'`);
+    await lake.renameColumn('measurements', 'reading', 'value');
+    const bounds = () => metadata(path, 'SELECT min_value, max_value FROM ducklake_table_column_stats');
+    await assert.rejects(lake.transaction(async tx => {
+      await tx.promoteColumn('measurements', 'value', 'float64');
+      throw new Error('rollback');
+    }), /rollback/);
+    assert.deepEqual(bounds(), [{ min_value: '-0.1', max_value: '0.1' }]);
+    await lake.promoteColumn('measurements', 'value', 'float64');
+    assert.deepEqual(metadata(path, 'SELECT min_value, max_value FROM ducklake_file_column_stats ORDER BY data_file_id'),
+      [-value, value].map(n => ({ min_value: String(n), max_value: String(n) })));
+    await lake.append('measurements', [{ value: 0.1 }]);
+    assert.deepEqual(bounds(), [{ min_value: String(-value), max_value: String(value) }]);
+    assert.deepEqual(await lake.read('measurements', { snapshot: before.id, where: { reading: 0.1 } }),
+      [{ reading: value }]);
+    // A catalog promoted by an older writer still has short bounds on the FLOAT files.
+    raw.exec("UPDATE ducklake_file_column_stats SET min_value = '0.1', max_value = '0.1' WHERE data_file_id = 1");
+    for (const n of [-value, value, 0.1]) {
+      const where = { value: n };
+      assert.equal((await lake.planFiles('measurements', { where })).length, 1);
+      assert.deepEqual(await lake.read('measurements', { where }), [where]);
+    }
+  } finally { raw.close(); }
+});
+
 test('dropping and recreating an object preserves its historical identity and files', async t => {
   const { lake } = await fixture(t);
   await lake.createSchema('shop');

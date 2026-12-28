@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { checkName, fold, lookup, quote, schema, schemas, splitName, table, tables, tableStats, visible } from './catalog.js';
 import type { Commit } from './snapshots.js';
-import { defaultStats } from './stats.js';
+import { defaultStats, widenFloatStats } from './stats.js';
 import { directoryName } from './storage.js';
 import { validatePartition } from './partition.js';
 import type { ColumnDefinition, PartitionKey } from './types.js';
@@ -186,6 +186,7 @@ export async function alterColumn(tx: Commit, name: string, field: string, chang
     if (!widening && !(col.type === 'null' && type !== 'null')) {
       throw new Error(`Invalid promotion: ${col.type} to ${type}`);
     }
+    if (col.type === 'float32' && type === 'float64') await widenFloatStats(tx.sql, id, col.id);
     col.type = type;
     col.initialDefault = normalizeValue(type, col.initialDefault);
     col.defaultValue = normalizeValue(type, col.defaultValue);

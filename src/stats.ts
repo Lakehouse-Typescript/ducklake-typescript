@@ -11,6 +11,55 @@ interface GlobalStats {
   max_is_exact: boolean | null;
 }
 
+// A short FLOAT literal such as 0.1 round-trips through FLOAT, but has a
+// different value when another engine starts reading it directly as DOUBLE.
+function widenBound(text: string | null) {
+  try {
+    const value = parseStat('float32', text);
+    return Number.isNaN(value) ? null : formatStat('float64', value);
+  } catch {
+    // An unfamiliar statistic is optional. Leave that side unbounded.
+    return null;
+  }
+}
+
+export async function widenFloatStats(sql: SqlSession, table: number, column: number) {
+  const [global] = await sql.all<GlobalStats>(
+    'SELECT * FROM ducklake_table_column_stats WHERE table_id = ? AND column_id = ?', table, column);
+  if (global) {
+    const low = widenBound(global.min_value);
+    const high = widenBound(global.max_value);
+    await sql.run(`UPDATE ducklake_table_column_stats SET min_value = ?, max_value = ?,
+      min_is_exact = ?, max_is_exact = ? WHERE table_id = ? AND column_id = ?`,
+      low, high, low === null ? null : global.min_is_exact, high === null ? null : global.max_is_exact,
+      table, column);
+  }
+
+  // Page by file ID so a large table needs bounded memory and SQL parameters.
+  const batch = 256;
+  let after = -1;
+  for (;;) {
+    const files = await sql.all<{ data_file_id: number; min_value: string | null; max_value: string | null }>(
+      `SELECT data_file_id, min_value, max_value FROM ducklake_file_column_stats
+       WHERE table_id = ? AND column_id = ? AND data_file_id > ? ORDER BY data_file_id LIMIT ${batch}`,
+      table, column, after);
+    const changes = files.map(f => ({
+      file: f, low: widenBound(f.min_value), high: widenBound(f.max_value),
+    })).filter(({ file, low, high }) => low !== file.min_value || high !== file.max_value);
+    if (changes.length) {
+      const tuples = changes.map(() => '(CAST(? AS BIGINT), ?, ?)').join(', ');
+      await sql.run(`WITH bounds (id, lo, hi) AS (VALUES ${tuples})
+        UPDATE ducklake_file_column_stats AS s SET min_value = b.lo, max_value = b.hi,
+        min_is_exact = CASE WHEN b.lo IS NULL THEN NULL ELSE s.min_is_exact END,
+        max_is_exact = CASE WHEN b.hi IS NULL THEN NULL ELSE s.max_is_exact END
+        FROM bounds b WHERE s.data_file_id = b.id AND s.table_id = ? AND s.column_id = ?`,
+        ...changes.flatMap(({ file, low, high }) => [file.data_file_id, low, high]), table, column);
+    }
+    if (files.length < batch) return;
+    after = files.at(-1)!.data_file_id;
+  }
+}
+
 function combine(column: Column, old: string | null, added: string | null, direction: number) {
   if (old === null || added === null) return null;
   return compareValues(column.type, parseStat(column.type, old), parseStat(column.type, added)) * direction > 0

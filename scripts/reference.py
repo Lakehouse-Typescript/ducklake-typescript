@@ -86,6 +86,14 @@ with duckdb.connect(config=config) as db:
     catalog = literal("ducklake:sqlite:" + path)
     if mode == "roundtrip":
         result = roundtrip(db, catalog, *args)
+    elif mode == "float":
+        db.execute(f"ATTACH {catalog} AS lake (DATA_PATH {literal(path + '.files')}, DATA_INLINING_ROW_LIMIT 0)")
+        db.execute("CREATE TABLE lake.samples (value FLOAT)")
+        db.execute("INSERT INTO lake.samples VALUES (0.1)")
+        result = db.execute("SELECT value FROM lake.samples").fetchone()[0]
+    elif mode == "verify_float":
+        db.execute(f"ATTACH {catalog} AS lake (READ_ONLY)")
+        result = [db.execute("SELECT value FROM lake.samples WHERE value = ?", [float(n)]).fetchall() for n in args]
     elif mode == "calendar":
         db.execute(f"ATTACH {catalog} AS lake (DATA_PATH {literal(path + '.files')}, DATA_INLINING_ROW_LIMIT 0)")
         db.execute("CREATE TABLE lake.precise (ts TIMESTAMP_NS)")
