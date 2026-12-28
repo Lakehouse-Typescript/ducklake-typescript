@@ -1,7 +1,8 @@
 import { columnsAt, lookup, quote, table, visible } from './catalog.js';
 import { streamData, streamDeletes } from './parquet.js';
 import type { Context } from './snapshots.js';
-import type { SqlCatalog } from './sql.js';
+import { textReader, type SqlCatalog } from './sql.js';
+import { statBounds } from './stats.js';
 import { childPath, openFile, type FileStore } from './storage.js';
 import type { DataFile, Predicate, ReadOptions, Table } from './types.js';
 import { callWithRow, compareValues, copyValue, normalizeValue, parseLiteral, parseStat, type Column, type Row, type Value } from './values.js';
@@ -44,7 +45,7 @@ interface Bounds {
 
 type Equality = { column: Column; value: Value };
 
-function excluded({ column, value }: Equality, stats: Bounds) {
+function excluded({ column, value }: Equality, stats: Bounds, decode: (value: string | null) => string | null) {
   if (value === null) return stats.null_count === 0;
   if (stats.value_count === 0) return true;
   if (Number.isNaN(value)) return false;
@@ -53,8 +54,8 @@ function excluded({ column, value }: Equality, stats: Bounds) {
     // type at file creation, even if the column was renamed in the meantime.
     if (column.type === 'float64' && stats.source_type !== 'float32' && stats.source_type !== 'float64') return false;
     const type = column.type === 'float64' && stats.source_type === 'float32' ? 'float32' : column.type;
-    const min = parseStat(type, stats.min_value);
-    const max = parseStat(type, stats.max_value);
+    const min = parseStat(type, decode(stats.min_value));
+    const max = parseStat(type, decode(stats.max_value));
     return (min !== null && compareValues(column.type, value, min) < 0)
       || (max !== null && compareValues(column.type, value, max) > 0);
   } catch {
@@ -74,15 +75,16 @@ async function files({ sql, id }: Context, entry: Table, filters: Equality[], de
     entry.id, id, id, entry.id, id, id);
   const skip = new Set<number>();
   for (const filter of filters) {
+    const bounds = statBounds(sql, filter.column);
     const stats = await sql.all<Bounds>(filter.column.type === 'float64'
       ? `SELECT s.data_file_id, s.min_value, s.max_value, s.null_count, s.value_count, c.column_type AS source_type
          FROM ducklake_file_column_stats s JOIN ducklake_data_file f ON f.data_file_id = s.data_file_id
          LEFT JOIN ducklake_column c ON c.table_id = s.table_id AND c.column_id = s.column_id
            AND c.begin_snapshot <= f.begin_snapshot AND (c.end_snapshot IS NULL OR c.end_snapshot > f.begin_snapshot)
          WHERE s.table_id = ? AND s.column_id = ?`
-      : `SELECT data_file_id, min_value, max_value, null_count, value_count
+      : `SELECT data_file_id, ${bounds.select}, null_count, value_count
          FROM ducklake_file_column_stats WHERE table_id = ? AND column_id = ?`, entry.id, filter.column.id);
-    for (const item of stats) if (excluded(filter, item)) skip.add(item.data_file_id);
+    for (const item of stats) if (excluded(filter, item, bounds.decode)) skip.add(item.data_file_id);
   }
   const mapped = new Set(rows.map(r => r.mapping_id).filter(id => id !== null));
   const mappings = new Map<number, Record<string, number>>();
@@ -197,12 +199,9 @@ async function inlineRows(ctx: Context, entry: Table, catalog?: SqlCatalog) {
     const select = fields.map((field, i) => {
       if (!field) return 'NULL AS c' + i;
       const name = quote(field.name);
-      // Older node:sqlite releases truncate TEXT at the first NUL. Read the full UTF-8 bytes.
-      if (sql.dialect === 'sqlite' && (field.type === 'varchar' || field.type === 'json')) {
-        return `CAST(${name} AS BLOB) AS c${i}`;
-      }
       // Preserve BIGINT precision through SQL drivers that return JS numbers.
-      const expression = field.type.endsWith('int64') ? `CAST(${name} AS TEXT)` : name;
+      const expression = field.type.endsWith('int64')
+        ? `CAST(${name} AS TEXT)` : textReader(sql, field.type).select(name);
       return expression + ' AS c' + i;
     });
     sources.push({ relation, select, fields });
@@ -220,14 +219,15 @@ async function inlineRows(ctx: Context, entry: Table, catalog?: SqlCatalog) {
         const values = catalog ? await catalog.transaction('read', query) : await query(sql);
         for (const cells of values) {
           const row = Object.fromEntries(entry.columns.map((col, index) => {
-            let value = cells['c' + index];
-            if (value instanceof Uint8Array && (col.type === 'varchar' || col.type === 'json')) {
-              // The PostgreSQL extension stores these as BYTEA so they can contain NUL.
-              value = utf8.decode(value);
-            }
             let parsed: Value;
             const field = fields[index];
             if (field) {
+              let value = cells['c' + index];
+              if (field.type === 'varchar' || field.type === 'json') {
+                // PostgreSQL uses BYTEA so these values can contain NUL.
+                if (value instanceof Uint8Array) value = utf8.decode(value);
+                else if (typeof value === 'string') value = textReader(sql, field.type).decode(value);
+              }
               // A short FLOAT literal must round at its original precision before widening to DOUBLE.
               const type = field.type === 'float32' && col.type === 'float64' ? field.type : col.type;
               parsed = typeof value === 'string' || (type === 'boolean' && typeof value === 'number')

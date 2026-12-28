@@ -16,6 +16,21 @@ export interface SqlCatalog {
   close(): Promise<void>;
 }
 
+// Some node:sqlite versions stop reading TEXT at the first NUL. JSON quoting
+// escapes it and lets SQLite handle the catalog's UTF-8 or UTF-16 encoding.
+const sqliteText = {
+  select: (name: string) => `json_quote(${name})`,
+  decode: (value: string | null): string | null => value === null ? null : JSON.parse(value),
+};
+const plainText = {
+  select: (name: string) => name,
+  decode: (value: string | null) => value,
+};
+
+export function textReader(sql: SqlSession, type: string) {
+  return sql.dialect === 'sqlite' && (type === 'varchar' || type === 'json') ? sqliteText : plainText;
+}
+
 /** Retain staged files until the outcome can be checked against the catalog. */
 export class CommitOutcomeUnknownError extends Error {
   constructor(cause: unknown) {

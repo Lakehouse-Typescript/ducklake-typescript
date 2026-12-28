@@ -1,5 +1,5 @@
 import type { ColumnStats } from './parquet.js';
-import type { SqlSession } from './sql.js';
+import { textReader, type SqlSession } from './sql.js';
 import { compareValues, formatStat, parseStat, type Column } from './values.js';
 
 interface GlobalStats {
@@ -9,6 +9,14 @@ interface GlobalStats {
   max_value: string | null;
   min_is_exact: boolean | null;
   max_is_exact: boolean | null;
+}
+
+export function statBounds(sql: SqlSession, column: Column) {
+  const { select, decode } = textReader(sql, column.type);
+  return {
+    select: `${select('min_value')} AS min_value, ${select('max_value')} AS max_value`,
+    decode,
+  };
 }
 
 // A short FLOAT literal such as 0.1 round-trips through FLOAT, but has a
@@ -82,11 +90,15 @@ export async function updateGlobalStats(sql: SqlSession, table: number, column: 
   stats: ColumnStats, priorRows: number) {
   const { columnId, valueCount, nullCount, min, max, containsNaN } = stats;
   const nan = column.type.startsWith('float') ? containsNaN : null;
+  const bounds = statBounds(sql, column);
   const [old] = await sql.all<GlobalStats>(
-    'SELECT * FROM ducklake_table_column_stats WHERE table_id = ? AND column_id = ?', table, columnId);
+    `SELECT contains_null, contains_nan, min_is_exact, max_is_exact, ${bounds.select}
+     FROM ducklake_table_column_stats WHERE table_id = ? AND column_id = ?`, table, columnId);
   if (old && priorRows) {
-    const low = valueCount ? combine(column, old.min_value, min, -1) : old.min_value;
-    const high = valueCount ? combine(column, old.max_value, max, 1) : old.max_value;
+    const oldMin = bounds.decode(old.min_value);
+    const oldMax = bounds.decode(old.max_value);
+    const low = valueCount ? combine(column, oldMin, min, -1) : oldMin;
+    const high = valueCount ? combine(column, oldMax, max, 1) : oldMax;
     await sql.run(`UPDATE ducklake_table_column_stats SET contains_null = ?, contains_nan = ?,
       min_value = ?, max_value = ?, min_is_exact = ?, max_is_exact = ? WHERE table_id = ? AND column_id = ?`,
       nullCount > 0 || old.contains_null, nan === true || old.contains_nan, low, high,
