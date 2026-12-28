@@ -220,3 +220,21 @@ if (process.env.DUCKLAKE_TEST_POSTGRES) {
     }
   });
 }
+
+test('SQLite accepts the next write after a failed callback or a constraint rollback', async t => {
+  const catalog = new SQLiteCatalog(':memory:');
+  t.after(() => catalog.close());
+  await catalog.transaction('write', sql => sql.run('CREATE TABLE orders (id INTEGER PRIMARY KEY)'));
+  const failure = new Error('cancel order');
+  await assert.rejects(catalog.transaction('write', async sql => {
+    await sql.run('INSERT INTO orders VALUES (1)');
+    throw failure;
+  }), error => error === failure);
+  await assert.rejects(catalog.transaction('write', async sql => {
+    await sql.run('INSERT INTO orders VALUES (2)');
+    await sql.run('INSERT OR ROLLBACK INTO orders VALUES (2)');
+  }), /UNIQUE constraint failed/);
+  await catalog.transaction('write', sql => sql.run('INSERT INTO orders VALUES (3)'));
+  const rows = await catalog.transaction('read', sql => sql.all('SELECT id FROM orders'));
+  assert.deepEqual(rows.map(row => row.id), [3]);
+});

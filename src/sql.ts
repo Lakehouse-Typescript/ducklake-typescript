@@ -119,7 +119,17 @@ export class SQLiteCatalog implements SqlCatalog {
       return result;
     } catch (error) {
       session.active = false;
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      // Node 23 omits isTransaction. Only an explicit false confirms that
+      // SQLite has already rolled back the transaction.
+      if (this.db.isTransaction !== false) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch (rollback) {
+          if (!(rollback instanceof Error && rollback.message === 'cannot rollback - no transaction is active')) {
+            throw new AggregateError([error, rollback], 'SQLite transaction and rollback both failed', { cause: error });
+          }
+        }
+      }
       throw error;
     }
   }
