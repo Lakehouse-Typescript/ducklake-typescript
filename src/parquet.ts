@@ -2,7 +2,7 @@ import { readParquetLayout, streamParquet, type ParquetFileLayout, type RangeFil
 import { memoryFile } from './storage.js';
 import type { ReadOptions } from './types.js';
 import { parquetReadBuffer, parquetReadChunks, parquetWrite, type parquetTypes } from 'parquet-typescript/internal';
-import { compareValues, decimalParts, formatStat, normalizeValue } from './values.js';
+import { compareValues, copyValue, decimalParts, formatStat, normalizeValue } from './values.js';
 import type { Column, DataType, Row, Value } from './values.js';
 
 export interface ColumnStats {
@@ -326,7 +326,7 @@ export async function* streamData(file: RangeFile, columns: Column[], snapshotId
     if (!visible(record, snapshot, snapshotId)) continue;
     const row: Row = Object.fromEntries(columns.map(column => {
       const field = fields.get(column.id);
-      const value = field ? promote(column.type, field, record[field.name]) : column.initialDefault;
+      const value = field ? promote(column.type, field, record[field.name]) : copyValue(column.initialDefault);
       if (value === null && !column.nullable) throw new Error(`Unexpected null for ${column.name}`);
       return [column.name, value];
     }));

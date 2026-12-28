@@ -12,14 +12,27 @@ import type {
   AddFilesOptions, AppendOptions, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
   PartitionKey, Predicate, ReadOptions, Snapshot, Table,
 } from './types.js';
-import type { DataType, Row, Value } from './values.js';
+import { copyRow, copyValue, type DataType, type Row, type Value } from './values.js';
 import { append, modify, type Update } from './write.js';
 
 type Read = <T>(at: AtSnapshot, work: (ctx: Context) => Promise<T>) => Promise<T>;
 type Write<T> = (options: CommitOptions, work: (tx: Commit) => Promise<void>) => Promise<T>;
 
+function copyColumn({ name, type, nullable, default: value }: ColumnDefinition): ColumnDefinition {
+  return { name, type, nullable, default: copyValue(value ?? null) };
+}
+
 class Operations<Result> {
   constructor(private readonly inspect: Read, private readonly mutate: Write<Result>) {}
+
+  // Capture mutable inputs before the catalog queue runs. A throwing getter
+  // must fail the queued operation just like a validation error during a write.
+  private submit<T>(options: CommitOptions, capture: () => T, write: (tx: Commit, input: T) => Promise<void>) {
+    let input: T;
+    try { input = capture(); }
+    catch (error) { return this.mutate(options, async () => { throw error; }); }
+    return this.mutate(options, tx => write(tx, input));
+  }
 
   listSchemas(at: AtSnapshot = {}) {
     return this.inspect(at, catalog.schemas);
@@ -51,7 +64,8 @@ class Operations<Result> {
 
   createTable(name: string, columns: readonly ColumnDefinition[], options: CreateTableOptions = {}) {
     const { partitionBy, ...commit } = options;
-    return this.mutate(commit, tx => ddl.createTable(tx, name, columns, partitionBy));
+    return this.submit(commit, () => ({ columns: columns.map(copyColumn), partitionBy: structuredClone(partitionBy) }),
+      (tx, input) => ddl.createTable(tx, name, input.columns, input.partitionBy));
   }
 
   dropTable(name: string, options: CommitOptions = {}) {
@@ -63,7 +77,7 @@ class Operations<Result> {
   }
 
   addColumn(name: string, column: ColumnDefinition, options: CommitOptions = {}) {
-    return this.mutate(options, tx => ddl.addColumn(tx, name, column));
+    return this.submit(options, () => copyColumn(column), (tx, input) => ddl.addColumn(tx, name, input));
   }
 
   renameColumn(name: string, column: string, to: string, options: CommitOptions = {}) {
@@ -75,7 +89,7 @@ class Operations<Result> {
   }
 
   setDefault(name: string, column: string, value: Value, options: CommitOptions = {}) {
-    return this.mutate(options, tx => ddl.alterColumn(tx, name, column, { default: value }));
+    return this.submit(options, () => copyValue(value), (tx, input) => ddl.alterColumn(tx, name, column, { default: input }));
   }
 
   promoteColumn(name: string, column: string, type: DataType, options: CommitOptions = {}) {
@@ -88,7 +102,10 @@ class Operations<Result> {
 
   append(name: string, rows: readonly Row[], options: AppendOptions = {}) {
     const { inline, ...commit } = options;
-    return this.mutate(commit, tx => append(tx, name, rows, inline));
+    return this.submit(commit, () => {
+      if (!Array.isArray(rows)) throw new TypeError('Expected an array of rows');
+      return Array.from(rows, row => copyRow(row));
+    }, (tx, batch) => append(tx, name, batch, inline));
   }
 
   addFiles(name: string, paths: readonly string[], options: AddFilesOptions = {}) {

@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { DuckLake } from '../dist/index.js';
+
+async function open(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'ducklake-rows-'));
+  const lake = await DuckLake.open(join(dir, 'lake.sqlite'));
+  t.after(async () => {
+    await lake.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return lake;
+}
+
+const id = { name: 'id', type: 'int32', nullable: false };
+const blob = { name: 'data', type: 'blob' };
+const bytes = n => Uint8Array.of(n);
+const byId = (a, b) => a.id - b.id;
+
+for (const inline of [false, true]) {
+  const mode = inline ? 'inline' : 'Parquet';
+  test(mode + ' appends capture the batch, rows and byte views as submitted', async t => {
+    const lake = await open(t);
+    await lake.createTable('items', [id, blob]);
+    const data = Buffer.from([4, 1, 9]).subarray(1, 2);
+    const row = { id: 1, data };
+    const batch = [row];
+    const pending = lake.append('items', batch, { inline });
+    data[0] = row.id = 2;
+    batch.push(row);
+    const first = await pending;
+    await lake.transaction(async tx => {
+      const next = tx.append('items', [row], { inline });
+      data[0] = row.id = 3;
+      await next;
+    });
+    const original = { id: 1, data: bytes(1) };
+    assert.deepEqual(await lake.read('items', { snapshot: first.id }), [original]);
+    assert.deepEqual((await lake.read('items')).sort(byId), [original, { id: 2, data: bytes(2) }]);
+  });
+
+  test(mode + ' defaults and callback results belong to each row', async t => {
+    const lake = await open(t);
+    await lake.createTable('items', [id]);
+    await lake.append('items', [{ id: 1 }, { id: 2 }], { inline });
+    const buffer = Buffer.from([7]);
+    const adding = lake.addColumn('items', { ...blob, default: buffer });
+    buffer[0] = 8;
+    const added = await adding;
+    const rows = await lake.read('items');
+    rows[0].data[0] = 99;
+    assert.deepEqual(rows[1].data, bytes(7));
+    for await (const row of lake.scan('items', { columns: ['data'] })) {
+      assert.deepEqual(row.data, bytes(7));
+      row.data[0] = 100;
+    }
+    await lake.update('items', () => true, row => {
+      buffer[0] = row.id;
+      return { data: buffer };
+    });
+    assert.deepEqual((await lake.read('items')).sort(byId), [{ id: 1, data: bytes(1) }, { id: 2, data: bytes(2) }]);
+    assert.deepEqual((await lake.read('items', { snapshot: added.id })).map(r => r.data), [bytes(7), bytes(7)]);
+  });
+}
+
+test('queued schema changes retain their submitted binary defaults', async t => {
+  const lake = await open(t);
+  const data = new Uint8Array(new SharedArrayBuffer(1));
+  data[0] = 1;
+  const creating = lake.createTable('items', [id, { ...blob, default: data }]);
+  data[0] = 2;
+  await creating;
+  await lake.append('items', [Object.defineProperty({}, 'id', { value: 1 })]);
+  const changing = lake.setDefault('items', 'data', data);
+  data[0] = 3;
+  await changing;
+  await lake.append('items', [{ id: 2 }]);
+  assert.deepEqual((await lake.read('items')).sort(byId), [{ id: 1, data: bytes(1) }, { id: 2, data: bytes(2) }]);
+});
+
+test('a failed row capture aborts the whole transaction even when caught', async t => {
+  const lake = await open(t);
+  await lake.createTable('items', [id]);
+  await assert.rejects(lake.transaction(async tx => {
+    await tx.append('items', [{ id: 1 }]);
+    await assert.rejects(tx.append('items', [{ get id() { throw new Error('reading id'); } }]), /reading id/);
+  }), /reading id/);
+  assert.deepEqual(await lake.read('items'), []);
+});

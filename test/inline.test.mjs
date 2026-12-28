@@ -68,6 +68,28 @@ test('inline appends register one SQL table per layout and preserve old row vers
   }
 });
 
+test('inline FLOAT values keep their original precision after widening to DOUBLE', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ducklake-float-'));
+  const file = join(dir, 'lake.sqlite');
+  const lake = await DuckLake.open(file);
+  t.after(async () => {
+    await lake.close();
+    await rm(dir, { recursive: true });
+  });
+  await lake.createTable('measurements', [{ name: 'value', type: 'float32' }]);
+  const first = await lake.append('measurements', [{ value: 0.1 }, { value: null }], inline);
+  // DuckDB writes the shortest round-tripping FLOAT literal to SQLite.
+  const sql = new DatabaseSync(file);
+  try { sql.exec("UPDATE ducklake_inlined_data_1_1 SET value = '0.1' WHERE value IS NOT NULL"); }
+  finally { sql.close(); }
+  await lake.promoteColumn('measurements', 'value', 'float64');
+  await lake.append('measurements', [{ value: 0.1 }], inline);
+  const original = [{ value: Math.fround(0.1) }, { value: null }];
+  assert.deepEqual(await lake.read('measurements', { snapshot: first.id }), original);
+  assert.deepEqual(await lake.read('measurements'), [...original, { value: 0.1 }]);
+  assert.deepEqual(await lake.read('measurements', { where: original[0] }), [original[0]]);
+});
+
 test('an incompatible second layout at the same version rolls the transaction back', async t => {
   const lake = await DuckLake.open({ catalog: ':memory:', dataPath: 'memory://test/' });
   t.after(() => lake.close());

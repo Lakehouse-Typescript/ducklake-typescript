@@ -92,7 +92,7 @@ to address a schema or nested schema. Match row object keys to the column names.
 | `addColumn`, `renameColumn`, `dropColumn`, `setDefault`, `promoteColumn` | Evolve the schema by field ID. Initial defaults fill older files. Current defaults apply to new rows. Promote a null column to a scalar, widen integers within the same sign or widen float32 to float64. |
 | `setPartitioning(name, keys)` | Group future writes by column or calendar keys. Use an empty array for unpartitioned writes. |
 | `append(name, rows)` | Write one Parquet file per partition in this batch. Pass `{ inline: true }` to store a small batch directly in SQL. |
-| `addFiles(name, paths, options)` | [Register Parquet files](#register-parquet-files) in an unpartitioned table. Pass `readLimits` and `signal` to control validation. |
+| `addFiles(name, paths, options)` | [Register Parquet files](#register-parquet-files) in partitioned and unpartitioned tables. Pass `readLimits` and `signal` to control validation. |
 | `delete(name, predicate)`, `update(name, predicate, patch)` | Use synchronous callbacks. Return a boolean from the predicate and a partial row from the patch. Updates preserve logical row IDs. |
 | `read(name, options)`, `scan(name, options)` | Return an array or an async iterator. Both accept `snapshot`, `columns`, `limit` and `where`. Equality objects combine keys with AND and prune files using typed statistics. A predicate evaluates each row. |
 | `planFiles(name, options)` | List candidate Parquet files with partition values, row group counts, position deletes and mappings. Use `read` or `scan` to include the rows stored in SQL. |
@@ -110,6 +110,17 @@ computes column statistics as it reads. Local files and stores with
 `openRangeSource` stream one row group at a time. Keep the files available
 at their original paths so earlier snapshots can read them too.
 
+For a partitioned table, include the partition columns in each file. The
+importer applies the table's current transforms to the rows as it reads them.
+Each file must belong to one partition, and a batch can span many partitions.
+For example, a table partitioned by city and month can register a January
+file for Oslo and a February file for Paris together. The importer uses the
+values in the file, so you can keep your existing directory layout.
+
+If a partition changes within a file, the error identifies the file, column,
+transform and first conflicting row. Row numbers start at 1 and continue
+across row groups. Split the file by partition and retry the batch.
+
 ```ts
 await lake.addFiles('orders', ['january.parquet', 'february.parquet'], {
   readLimits: { rowGroupBytes: 64 * 1024 * 1024 },
@@ -119,8 +130,9 @@ await lake.addFiles('orders', ['january.parquet', 'february.parquet'], {
 
 The byte limit applies to each row group's declared uncompressed columns.
 Choose a limit that also leaves memory for the footer, buffers and decoded
-values. Cancellation rolls back the entire registration and preserves the
-original files.
+values. Cancellation or a file that spans multiple partitions rolls back
+the entire registration and preserves the original files. Use `append` to
+group rows from a mixed batch into new files by partition.
 
 ## Streaming scans
 
@@ -175,6 +187,11 @@ microsecond rounding. Hour and epoch keys retain nanosecond precision.
 Null and infinite dates share the null partition.
 
 ## Transactions
+
+`append` captures the submitted rows and their binary values immediately.
+You can reuse a batch or a byte buffer after the call. Each `update` callback
+can also reuse a buffer. Reads return independent byte arrays for each row,
+including rows that inherit a column default.
 
 Each write returns its committed snapshot. An empty append or a predicate
 matching zero rows returns the current snapshot. Group writes to several

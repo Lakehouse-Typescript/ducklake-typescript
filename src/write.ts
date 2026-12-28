@@ -7,8 +7,8 @@ import { inline } from './inline.js';
 import { register, saveStats } from './files.js';
 import { childPath } from './storage.js';
 import type { DataFile, Predicate, Table } from './types.js';
-import { partitionValue, validatePartition } from './partition.js';
-import { normalizeValue, type Row } from './values.js';
+import { partitionKeys } from './partition.js';
+import { copyRow, normalizeValue, type Row } from './values.js';
 
 function normalize(entry: Table, input: Row) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected a row object');
@@ -30,12 +30,10 @@ interface Batch {
 
 function partition(entry: Table, rows: readonly Row[], rowIds?: number[]) {
   const groups = new Map<string, Batch>();
-  const keys = entry.partitionBy.map(key => entry.columns.find(col => col.name === key)!);
-  keys.forEach((column, i) => validatePartition(column.type, entry.transforms[i]));
+  const keys = partitionKeys(entry);
   for (const [index, input] of rows.entries()) {
     const row = normalize(entry, input);
-    const values = keys.map((col, i) => partitionValue(col.type, row[col.name], entry.transforms[i]));
-    if (values.some(value => value?.includes('\0'))) throw new Error('A partition value cannot contain NUL');
+    const values = keys.map(key => key(row));
     const key = JSON.stringify(values);
     let batch = groups.get(key);
     if (!batch) groups.set(key, batch = { keys: values, rows: [], ids: [] });
@@ -62,7 +60,6 @@ async function insert(tx: Commit, entry: Table, rows: readonly Row[], rowIds?: n
 }
 
 export async function append(tx: Commit, name: string, rows: readonly Row[], inlined = false) {
-  if (!Array.isArray(rows)) throw new TypeError('Expected an array of rows');
   const entry = await table(tx, name);
   if (inlined && rows.length) return inline(tx, entry, rows.map(row => normalize(entry, row)));
   await insert(tx, entry, rows);
@@ -97,7 +94,7 @@ export async function modify(tx: Commit, name: string, predicate: Predicate, upd
     if (!patch || typeof patch !== 'object' || Array.isArray(patch) || 'then' in patch && typeof patch.then === 'function') {
       throw new Error('An update must return a row or partial row');
     }
-    replacements.push({ ...row, ...patch });
+    replacements.push(copyRow(row, patch));
     ids.push(id);
   }
   for (const file of files) {

@@ -46,6 +46,8 @@ try {
 
 The first snapshot keeps the Oslo amount at `12.50`. The latest snapshot shows `15.00`. Reopen the same SQLite file to query the saved versions.
 
+Already have Parquet files? [Register them in place](GUIDE.md#register-parquet-files) with `addFiles`. For the table above, each file can contain orders from one city.
+
 For a separate project, install the archive produced by `npm pack`. SQLite uses Node’s built-in driver. For PostgreSQL, provide a connection pool.
 
 [Catalog guide](GUIDE.md) · [Transactions](GUIDE.md#transactions) · [Compatibility](GUIDE.md#values-and-compatibility) · [Verification](GUIDE.md#verification)

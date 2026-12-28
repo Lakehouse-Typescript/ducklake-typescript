@@ -3,6 +3,7 @@ import { readParquetLayout } from 'parquet-typescript';
 import type { parquetTypes } from 'parquet-typescript/internal';
 import { lookup, table, tableStats, visible } from './catalog.js';
 import { columnStatistics, streamData, type FileSummary } from './parquet.js';
+import { partitionKeys } from './partition.js';
 import type { Commit } from './snapshots.js';
 import { writeStats } from './stats.js';
 import { childPath, openFile } from './storage.js';
@@ -62,8 +63,8 @@ export async function addFiles(tx: Commit, name: string, paths: readonly string[
   signal?.throwIfAborted();
   if (!Array.isArray(paths)) throw new TypeError('Expected an array of Parquet paths');
   const entry = await table(tx, name);
-  if (entry.partitionId !== null) throw new Error('File registration requires an unpartitioned table');
   if (!paths.length) return;
+  const keys = partitionKeys(entry);
   const stats = await tableStats(tx, entry.id);
   // Duplicate detection only needs visible paths, even for tables with many inlined deletes.
   const files = await tx.sql.all<{ path: string; path_is_relative: boolean }>(
@@ -85,7 +86,10 @@ export async function addFiles(tx: Commit, name: string, paths: readonly string[
     for (const [index, { element }] of tree.children.entries()) {
       const column = lookup(entry.columns, element.name, 'Column');
       if (found.has(column.id)) throw new Error('Ambiguous Parquet field: ' + element.name);
-      if (element.repetition_type === 'REPEATED' || element.unsupportedLogicalType || sourceType(element) !== column.type) {
+      const type = sourceType(element);
+      // Parquet stores timestamp_s as local MICROS. streamData checks each value for whole seconds.
+      const compatible = type === column.type || (type === 'timestamp' && column.type === 'timestamp_s');
+      if (element.repetition_type === 'REPEATED' || element.unsupportedLogicalType || !compatible) {
         throw new Error(`Expected ${column.type} for Parquet field ${element.name}`);
       }
       found.add(column.id);
@@ -97,8 +101,19 @@ export async function addFiles(tx: Commit, name: string, paths: readonly string[
     if (found.size !== entry.columns.length) throw new Error('Missing Parquet columns');
     const columns = entry.columns.map(columnStatistics);
     const rows = streamData(opened.file, entry.columns, tx.id, mapping, null, { layout, signal, readLimits });
+    const values: (string | null)[] = [];
     let count = 0;
     for await (const { row } of rows) {
+      // Each immutable file gets one partition tuple, even when it spans many row groups.
+      for (let i = 0; i < keys.length; i++) {
+        const value = keys[i](row);
+        if (!count) values.push(value);
+        else if (values[i] !== value) {
+          const column = JSON.stringify(entry.partitionBy[i]);
+          throw new Error(`Parquet file spans multiple partitions: ${path} ` +
+            `(row ${count + 1}, column ${column}, transform ${entry.transforms[i]})`);
+        }
+      }
       for (let i = 0; i < columns.length; i++) columns[i].add(row[entry.columns[i].name]);
       count++;
     }
@@ -106,7 +121,7 @@ export async function addFiles(tx: Commit, name: string, paths: readonly string[
     await register(tx, entry, stats, path, count, {
       sizeBytes: opened.file.size, footerSize: metadata.metadata_length, rowGroupCount: metadata.row_groups.length,
       stats: columns.map(column => column.finish()),
-    }, [], mappingId);
+    }, values, mappingId);
   }
   signal?.throwIfAborted();
   await saveStats(tx, entry.id, stats);

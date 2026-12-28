@@ -255,6 +255,30 @@ test('ASCII case folding keeps distinct non-ASCII tables and fields separate', a
   assert.deepEqual(await lake.read('q"uote'), [{ 'strange ?': Uint8Array.from(Buffer.from('NULL')) }]);
 });
 
+test('timestamp_s imports whole seconds from Parquet and rolls back fractional batches', async t => {
+  const { lake } = await fixture(t);
+  const seconds = [{ name: 'ts', type: 'timestamp_s' }];
+  await lake.createTable('source', seconds);
+  const rows = [{ ts: -1_000_000n }, { ts: 0n }, { ts: 2_000_000n }, { ts: null }];
+  await lake.append('source', rows);
+  const [valid] = await lake.planFiles('source');
+  await lake.createTable('micros', [{ name: 'ts', type: 'timestamp' }]);
+  for (const ts of [-1n, 1_000_001n]) await lake.append('micros', [{ ts: 0n }, { ts }]);
+  await lake.createTable('zoned', [{ name: 'ts', type: 'timestamptz' }]);
+  await lake.append('zoned', [{ ts: 0n }]);
+  const before = await lake.createTable('target', seconds);
+  for (const invalid of await lake.planFiles('micros')) {
+    await assert.rejects(lake.addFiles('target', [valid.path, invalid.path]), /precision of timestamp_s/);
+    assert.deepEqual(await lake.currentSnapshot(), before);
+    assert.deepEqual(await lake.planFiles('target'), []);
+  }
+  const [zoned] = await lake.planFiles('zoned');
+  await assert.rejects(lake.addFiles('target', [zoned.path]), /Expected timestamp_s/);
+  await lake.addFiles('target', [valid.path]);
+  assert.deepEqual(await lake.read('target'), rows);
+  assert.deepEqual(await lake.read('target', { where: rows[0] }), [rows[0]]);
+});
+
 test('registering a Parquet file maps by name, survives renames and never removes external data on rollback', async t => {
   const { lake, directory } = await fixture(t);
   const { writeParquet } = await import('parquet-typescript');
@@ -274,6 +298,41 @@ test('registering a Parquet file maps by name, survives renames and never remove
   assert.deepEqual(await lake.read('orders', { snapshot: initial.id }), rows);
   assert.deepEqual(await lake.read('orders'), [{ id: 1, label: 'one' }, { id: 3, label: null }]);
   assert.equal((await lake.planFiles('orders'))[0].path, external);
+});
+
+test('registered files use the active partition transforms and keep their layout across schema changes', async t => {
+  const { lake, directory } = await fixture(t);
+  const { writeParquet } = await import('parquet-typescript');
+  const { writeFile } = await import('node:fs/promises');
+  const fields = [{ name: 'TS', type: 'timestamp' }, { name: 'NAME', type: 'string' }, { name: 'ID', type: 'int' }];
+  const keys = ['name', { column: 'ts', transform: 'year' }, { column: 'ts', transform: 'epoch_month' }];
+  const created = await lake.createTable('events', [...columns, { name: 'ts', type: 'timestamp' }], { partitionBy: keys });
+  assert.deepEqual(await lake.addFiles('events', []), created);
+  const input = [
+    { id: 1, name: 'east', ts: -86_400_000_000n },
+    { id: 2, name: 'east', ts: -1n },
+    { id: 3, name: null, ts: null },
+  ];
+  const files = [join(directory, 'first.parquet'), join(directory, 'second.parquet')];
+  for (const [i, batch] of [input.slice(0, 2), input.slice(2)].entries()) {
+    await writeFile(files[i], writeParquet(fields, batch.map(({ id, name, ts }) => ({ ID: id, NAME: name, TS: ts }))));
+  }
+  const imported = await lake.addFiles('events', files);
+  const plan = await lake.planFiles('events');
+  const partitionId = (await lake.getTable('events')).partitionId;
+  assert.deepEqual(plan.map(f => f.partitionId), [partitionId, partitionId]);
+  assert.deepEqual(plan.map(f => f.partitionValues), [['east', '1969', '-1'], [null, null, null]]);
+  assert.deepEqual(await lake.read('events', { snapshot: created.id }), []);
+  assert.deepEqual((await lake.planFiles('events', { where: { name: 'east' } })).map(f => f.path), [files[0]]);
+  await lake.renameColumn('events', 'name', 'region');
+  await lake.setPartitioning('events', ['region']);
+  await lake.update('events', row => row.id === 1, () => ({ region: 'west' }));
+  assert.deepEqual((await lake.planFiles('events')).map(f => f.partitionValues), [
+    ['east', '1969', '-1'], [null, null, null], ['west'],
+  ]);
+  assert.deepEqual(await lake.read('events', { where: { region: 'west' } }), [{ id: 1, region: 'west', ts: input[0].ts }]);
+  assert.deepEqual(await lake.read('events', { snapshot: imported.id }), input);
+  assert.deepEqual(await lake.planFiles('events', { snapshot: imported.id }), plan);
 });
 
 test('the projection keeps filter fields available across both storage formats', async t => {

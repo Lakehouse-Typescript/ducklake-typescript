@@ -184,17 +184,22 @@ async function calendar(catalog) {
     await lake.createTable('epochs', [{ name: 'id', type: 'int32' }, { name: 'ts', type: 'timestamp' }],
       { partitionBy: [{ column: 'ts', transform: 'epoch_month' }] });
     await lake.append('epochs', [{ id: 5, ts: '1969-12-31 23:59:59.999999' }]);
+    const external = catalog + '.parquet';
+    await writeFile(external, writeParquet([{ name: 'TS', type: 'timestamp' }, { name: 'ID', type: 'int' }],
+      [{ ID: 7, TS: -86_400_000_000n }, { ID: 8, TS: -1n }]));
+    await lake.addFiles('epochs', [external]);
   } finally { await lake.close(); }
   assert.deepEqual(reference('verify_calendar', catalog, String(before)), [
     [{ id: 1, ts: '2024-02-29 23:59:59.999999' }, { id: 2, ts: null }],
     [{ id: 1, ts: '2024-03-01 00:00:00' }, { id: 2, ts: null }, { id: 3, ts: '2024-03-01 01:00:00' }],
-    [{ id: 5, ts: '1969-12-31 23:59:59.999999' }, { id: 6, ts: '1970-01-01 00:00:00' }],
+    [{ id: 5, ts: '1969-12-31 23:59:59.999999' }, { id: 6, ts: '1970-01-01 00:00:00' },
+      { id: 7, ts: '1969-12-31 00:00:00' }, { id: 8, ts: '1969-12-31 23:59:59.999999' }],
   ]);
   const reopened = await DuckLake.open({ catalog });
   try {
-    assert.deepEqual((await reopened.planFiles('epochs')).map(f => f.partitionValues), [['-1'], ['0']]);
+    assert.deepEqual((await reopened.planFiles('epochs')).map(f => f.partitionValues), [['-1'], ['-1'], ['0']]);
   } finally { await reopened.close(); }
-  console.log('DuckDB verified a month-boundary update and shared epoch partitions with TypeScript.');
+  console.log('DuckDB verified a month-boundary update and read both appended and imported epoch partitions.');
 }
 
 const directory = await mkdtemp(join(tmpdir(), 'ducklake-reference-'));

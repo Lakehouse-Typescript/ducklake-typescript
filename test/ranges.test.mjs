@@ -102,6 +102,60 @@ test('registration validates later row groups and rolls back every file on failu
   assert.deepEqual(closed, opened);
 });
 
+test('partition checks cover every row group in the same range scan and roll back the entire import', async t => {
+  const { storage, files, opened, closed, reads, operator } = remote();
+  operator.read = async () => assert.fail('whole object read');
+  const lake = await fixture(t, storage);
+  const before = await lake.setPartitioning('events', ['label']);
+  const schema = [{ name: 'id', type: 'int' }, { name: 'label', type: 'string' }];
+  const options = { rowGroupSizeBytes: 4096, columnEncodings: { id: 'plain' }, compression: 'uncompressed' };
+  const rows = Array.from({ length: 5000 }, (_, id) => ({ id, label: 'north' }));
+  const paths = ['s3://test/first', 's3://test/second'];
+  const first = writeParquet(schema, [{ id: -1, label: null }]);
+  const mixed = writeParquet(schema, [...rows, { id: 5000, label: null }], options);
+  assert.ok((await readParquetLayout(mixed)).metadata.row_groups.length > 1);
+  files.set('first', first);
+  files.set('second', mixed);
+  await assert.rejects(lake.addFiles('events', paths), {
+    message: 'Parquet file spans multiple partitions: s3://test/second (row 5001, column "label", transform identity)',
+  });
+  assert.deepEqual(await lake.currentSnapshot(), before);
+  assert.deepEqual(await lake.planFiles('events'), []);
+  assert.deepEqual(await lake.stats('events'), { recordCount: 0, nextRowId: 0, fileSizeBytes: 0 });
+  assert.deepEqual(opened, ['first', 'second']);
+  assert.deepEqual(closed, opened);
+  assert.deepEqual([...files], [['first', first], ['second', mixed]]);
+
+  files.set('second', writeParquet(schema, rows, options));
+  reads.length = 0;
+  await lake.addFiles('events', paths);
+  assert.deepEqual(opened, ['first', 'second', 'first', 'second']);
+  assert.deepEqual(closed, opened);
+  assert.deepEqual((await lake.planFiles('events')).map(f => f.partitionValues), [[null], ['north']]);
+  const partitionedReads = reads.splice(0);
+  await lake.createTable('flat', fields);
+  await lake.addFiles('flat', paths);
+  assert.deepEqual(reads, partitionedReads);
+});
+
+test('partition validation compares every transform and applies the same text rules as append', async t => {
+  const { storage, files } = remote();
+  const lake = await fixture(t, storage);
+  const before = await lake.createTable('visits', [{ name: 'city', type: 'varchar' }, { name: 'day', type: 'date' }],
+    { partitionBy: ['city', { column: 'day', transform: 'year' }, { column: 'day', transform: 'month' }] });
+  const source = [{ name: 'city', type: 'string' }, { name: 'day', type: 'date' }];
+  const add = rows => {
+    files.set('visits', writeParquet(source, rows));
+    return lake.addFiles('visits', ['s3://test/visits']);
+  };
+  await assert.rejects(add([{ city: 'Oslo', day: 30 }, { city: 'Oslo', day: 31 }]), /multiple partitions/);
+  await assert.rejects(add([{ city: null, day: 0 }, { city: '', day: 0 }]), /multiple partitions/);
+  const invalid = [{ city: 'Oslo\0', day: 0 }];
+  await assert.rejects(add(invalid), /partition value cannot contain NUL/);
+  await assert.rejects(lake.append('visits', invalid), /partition value cannot contain NUL/);
+  assert.deepEqual(await lake.currentSnapshot(), before);
+});
+
 test('imports honor read budgets, cancellation and size validation while releasing each source', async t => {
   const { storage, files, opened, closed, operator } = remote();
   const lake = await fixture(t, storage);

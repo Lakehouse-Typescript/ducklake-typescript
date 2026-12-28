@@ -4,7 +4,7 @@ import type { Context } from './snapshots.js';
 import type { SqlCatalog } from './sql.js';
 import { childPath, openFile, type FileStore } from './storage.js';
 import type { DataFile, Predicate, ReadOptions, Table } from './types.js';
-import { compareValues, normalizeValue, parseLiteral, parseStat, type Column, type Row, type Value } from './values.js';
+import { compareValues, copyValue, normalizeValue, parseLiteral, parseStat, type Column, type Row, type Value } from './values.js';
 
 interface FileRow {
   data_file_id: number;
@@ -214,11 +214,14 @@ async function inlineRows(ctx: Context, entry: Table, catalog?: SqlCatalog) {
               // The PostgreSQL extension stores these as BYTEA so they can contain NUL.
               value = utf8.decode(value);
             }
-            let parsed = col.initialDefault;
-            if (fields[index]) {
-              parsed = typeof value === 'string' || (col.type === 'boolean' && typeof value === 'number')
-                ? parseLiteral(col.type, String(value)) : normalizeValue(col.type, value);
-            }
+            let parsed: Value;
+            const field = fields[index];
+            if (field) {
+              // A short FLOAT literal must round at its original precision before widening to DOUBLE.
+              const type = field.type === 'float32' && col.type === 'float64' ? field.type : col.type;
+              parsed = typeof value === 'string' || (type === 'boolean' && typeof value === 'number')
+                ? parseLiteral(type, String(value)) : normalizeValue(type, value);
+            } else parsed = copyValue(col.initialDefault);
             return [col.name, parsed];
           }));
           after = Number(cells._ducklake_row_id);

@@ -8,6 +8,24 @@ export type DataType = typeof primitiveTypes[number] | `decimal(${number},${numb
 export type Value = null | boolean | number | bigint | string | Uint8Array;
 export type Row = Record<string, Value>;
 
+// Blob views, including Buffer slices, are the only mutable scalar values.
+export function copyValue(value: Value): Value {
+  return value instanceof Uint8Array ? new Uint8Array(value) : value;
+}
+
+export function copyRow(input: Row, patch?: Row): Row {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected a row object');
+  const row: Row = Object.create(null);
+  // Normalization looks up schema fields by ownership, including hidden ones.
+  for (const key of Object.getOwnPropertyNames(input)) {
+    const value = copyValue(input[key]);
+    if (Object.prototype.propertyIsEnumerable.call(input, key)) row[key] = value;
+    else Object.defineProperty(row, key, { value, writable: true });
+  }
+  if (patch) for (const key of Object.keys(patch)) row[key] = copyValue(patch[key]);
+  return row;
+}
+
 export interface Column {
   id: number;
   name: string;

@@ -1,5 +1,5 @@
-import type { PartitionTransform } from './types.js';
-import { formatLiteral, type DataType, type Value } from './values.js';
+import type { PartitionTransform, Table } from './types.js';
+import { formatLiteral, type DataType, type Row, type Value } from './values.js';
 
 const transforms = new Set<PartitionTransform>([
   'identity', 'year', 'month', 'day', 'hour', 'epoch_year', 'epoch_month', 'epoch_day', 'epoch_hour',
@@ -17,9 +17,22 @@ export function validatePartition(type: DataType, transform: string) {
   }
 }
 
+export function partitionKeys(entry: Table) {
+  return entry.partitionBy.map((name, i) => {
+    const { type } = entry.columns.find(column => column.name === name)!;
+    const transform = entry.transforms[i];
+    validatePartition(type, transform);
+    return (row: Row) => {
+      const value = partitionValue(type, row[name], transform);
+      if (value?.includes('\0')) throw new Error('A partition value cannot contain NUL');
+      return value;
+    };
+  });
+}
+
 // DuckLake stores calendar components and epoch offsets as decimal text. A
 // negative sub-millisecond timestamp still belongs to the preceding UTC hour.
-export function partitionValue(type: DataType, value: Value, transform: string): string | null {
+function partitionValue(type: DataType, value: Value, transform: string): string | null {
   if (transform === 'identity') return formatLiteral(type, value);
   if (value === null) return null;
   let hour: number;
