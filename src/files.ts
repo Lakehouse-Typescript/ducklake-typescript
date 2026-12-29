@@ -47,11 +47,20 @@ function sourceType(field: parquetTypes.SchemaElement): string | undefined {
     const zone = logical.isAdjustedToUTC ? 'timestamptz' : 'timestamp';
     return zone + (logical.unit === 'NANOS' ? '_ns' : logical.unit === 'MILLIS' && !logical.isAdjustedToUTC ? '_ms' : '');
   }
-  if (logical?.type === 'TIME') return logical.unit === 'MICROS' && !logical.isAdjustedToUTC ? 'time' : undefined;
+  if (logical?.type === 'TIME') {
+    const local = !logical.isAdjustedToUTC && (logical.unit === 'MICROS' || logical.unit === 'MILLIS');
+    return local ? 'time' : undefined;
+  }
   if (logical?.type === 'STRING') return 'varchar';
   if (logical) return logical.type.toLowerCase();
   if (field.converted_type === 'DECIMAL') return `decimal(${field.precision},${field.scale})`;
   if (field.converted_type === 'UTF8') return 'varchar';
+  // DuckDB reads converted-only timestamps as local. Explicit logical types
+  // above take precedence when a writer supplies both annotations.
+  if (field.converted_type === 'TIMESTAMP_MILLIS' && field.type === 'INT64') return 'timestamp_ms';
+  if (field.converted_type === 'TIMESTAMP_MICROS' && field.type === 'INT64') return 'timestamp';
+  if (field.converted_type === 'TIME_MILLIS' && field.type === 'INT32') return 'time';
+  if (field.converted_type === 'TIME_MICROS' && field.type === 'INT64') return 'time';
   if (field.converted_type) return field.converted_type.toLowerCase().replace('_', '');
   return ({ INT32: 'int32', INT64: 'int64', BYTE_ARRAY: 'blob', FLOAT: 'float32', DOUBLE: 'float64',
     BOOLEAN: 'boolean' } as Record<string, DataType>)[field.type ?? ''];
@@ -87,8 +96,9 @@ export async function addFiles(tx: Commit, name: string, paths: readonly string[
       const column = lookup(entry.columns, element.name, 'Column');
       if (found.has(column.id)) throw new Error('Ambiguous Parquet field: ' + element.name);
       const type = sourceType(element);
-      // Parquet stores timestamp_s as local MICROS. streamData checks each value for whole seconds.
-      const compatible = type === column.type || (type === 'timestamp' && column.type === 'timestamp_s');
+      // Local millis widen exactly to micros. streamData checks whole seconds for timestamp_s.
+      const compatible = type === column.type || (type === 'timestamp_ms' && column.type === 'timestamp')
+        || ((type === 'timestamp' || type === 'timestamp_ms') && column.type === 'timestamp_s');
       if (element.repetition_type === 'REPEATED' || element.unsupportedLogicalType || !compatible) {
         throw new Error(`Expected ${column.type} for Parquet field ${element.name}`);
       }

@@ -36,9 +36,9 @@ function storageType(type: DataType, postgres: boolean): string {
 function encode(type: DataType, value: Value, postgres: boolean): Value {
   if (value === null) return null;
   if (postgres && (type === 'varchar' || type === 'json')) return Buffer.from(String(value));
-  // Text preserves nanoseconds, the full uint64 range and SQLite NaN values.
+  // Both drivers stringify numeric -0 as 0. Bind its signed literal explicitly.
   if (type === 'uint64' || type === 'date' || type.startsWith('time')
-      || (!postgres && type.startsWith('float'))) return formatLiteral(type, value);
+      || (type.startsWith('float') && (!postgres || Object.is(value, -0)))) return formatLiteral(type, value);
   return value;
 }
 

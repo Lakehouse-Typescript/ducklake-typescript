@@ -161,6 +161,30 @@ test('FLOAT promotion preserves exact file and table bounds through renames and 
   } finally { raw.close(); }
 });
 
+test('signed floating zeros survive defaults and inline updates while sharing one partition', async t => {
+  const { lake } = await fixture(t);
+  for (const type of ['float32', 'float64']) {
+    const name = 'samples_' + type;
+    await lake.createTable(name, [{ name: 'id', type: 'int32' }]);
+    await lake.append(name, [{ id: 1 }]);
+    await lake.append(name, [{ id: 2 }], { inline: true });
+    await lake.addColumn(name, { name: 'v', type, default: -0 });
+    await lake.setPartitioning(name, ['v']);
+    const before = await lake.append(name, [{ id: 3, v: -0 }, { id: 4, v: 0 }, { id: 5 }]);
+    const partitions = (await lake.planFiles(name)).filter(file => file.partitionId !== null);
+    assert.deepEqual(partitions.map(file => file.partitionValues), [['0']]);
+    await lake.setDefault(name, 'v', 0);
+    await lake.append(name, [{ id: 6, v: -0 }, { id: 7 }], { inline: true });
+    if (type === 'float32') await lake.promoteColumn(name, 'v', 'float64');
+    const values = async options => (await lake.read(name, options)).sort((a, b) => a.id - b.id).map(row => row.v);
+    assert.deepEqual(await values({ snapshot: before.id }), [-0, -0, -0, 0, -0]);
+    const expected = [-0, -0, -0, 0, -0, -0, 0];
+    assert.deepEqual(await values({ where: { v: 0 } }), expected);
+    await lake.update(name, row => row.id === 6, () => ({}));
+    assert.deepEqual(await values({ where: { v: -0 } }), expected);
+  }
+});
+
 test('dropping and recreating an object preserves its historical identity and files', async t => {
   const { lake } = await fixture(t);
   await lake.createSchema('shop');

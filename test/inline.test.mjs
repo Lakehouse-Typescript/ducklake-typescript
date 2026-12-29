@@ -114,6 +114,8 @@ async function scalarTypes(lake) {
     ['details', 'json', '{"n":5}'],
     ['amount', 'float32', NaN],
     ['ratio', 'float64', Infinity],
+    ['zero32', 'float32', -0],
+    ['zero64', 'float64', -0],
     ['day', 'date', 20000],
     ['wall', 'time', 123456789n],
     ['instant', 'timestamptz', -1760000000000123n],

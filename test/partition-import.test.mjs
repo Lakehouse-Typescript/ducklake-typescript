@@ -1,7 +1,72 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { writeParquet } from 'parquet-typescript';
+import { parquetWrite } from 'parquet-typescript/internal';
 import { DuckLake, SQLiteCatalog } from 'ducklake-typescript';
+
+test('imports preserve millisecond and microsecond times in legacy Parquet files', async t => {
+  const files = new Map();
+  const storage = { async read(path) { return files.get(path); }, write: assert.fail, remove: assert.fail };
+  const lake = await DuckLake.open({ catalog: ':memory:', dataPath: 'memory://lake/', storage });
+  t.after(() => lake.close());
+  const fields = [
+    { name: 'stamp_ms', type: 'INT64', converted_type: 'TIMESTAMP_MILLIS' },
+    { name: 'stamp_us', type: 'INT64', converted_type: 'TIMESTAMP_MICROS' },
+    { name: 'time_ms', type: 'INT32', converted_type: 'TIME_MILLIS' },
+    { name: 'time_us', type: 'INT64', converted_type: 'TIME_MICROS' },
+    { name: 'clock', type: 'INT32', logical_type: { type: 'TIME', unit: 'MILLIS', isAdjustedToUTC: false } },
+  ];
+  const path = 'memory://input/legacy.parquet';
+  files.set(path, parquetWrite.encodeParquetColumns({
+    schema: [{ name: 'root', num_children: fields.length },
+      ...fields.map(field => ({ ...field, repetition_type: 'OPTIONAL' }))],
+    columns: fields.map(({ name }, i) => ({ name, data: [[-1n, -1n, 1, 1n, 1][i], null] })),
+  }).bytes);
+  await lake.createTable('events', fields.map(({ name }) => ({
+    name, type: name.startsWith('stamp') ? 'timestamp' : 'time',
+  })));
+  const registered = await lake.addFiles('events', [path]);
+  const row = { stamp_ms: -1000n, stamp_us: -1n, time_ms: 1000n, time_us: 1n, clock: 1000n };
+  assert.deepEqual(await lake.read('events', { where: row }), [row]);
+  const empty = Object.fromEntries(fields.map(({ name }) => [name, null]));
+  assert.deepEqual(await lake.read('events', { snapshot: registered.id }), [row, empty]);
+});
+
+test('legacy timestamp units respect target precision and UTC annotations during registration', async t => {
+  const files = new Map();
+  const storage = { async read(path) { return files.get(path); }, write: assert.fail, remove: assert.fail };
+  const lake = await DuckLake.open({ catalog: ':memory:', dataPath: 'memory://lake/', storage });
+  t.after(() => lake.close());
+  function source(name, value, zoned = false) {
+    const path = 'memory://input/' + name + '.parquet';
+    files.set(path, parquetWrite.encodeParquetColumns({
+      schema: [{ name: 'root', num_children: 1 }, {
+        name: 'ts', type: 'INT64', repetition_type: 'REQUIRED', converted_type: 'TIMESTAMP_MILLIS',
+        ...(zoned && { logical_type: { type: 'TIMESTAMP', unit: 'MILLIS', isAdjustedToUTC: true } }),
+      }],
+      columns: [{ name: 'ts', data: [value] }],
+    }).bytes);
+    return path;
+  }
+  const whole = source('whole', -1000n);
+  const fraction = source('fraction', -1n);
+  const utc = source('utc', 3n, true);
+  for (const type of ['timestamp_s', 'timestamp_ms', 'timestamptz']) {
+    await lake.createTable(type, [{ name: 'ts', type }]);
+  }
+  const before = await lake.currentSnapshot();
+  await assert.rejects(lake.addFiles('timestamp_s', [whole, fraction]), /precision of timestamp_s/);
+  await assert.rejects(lake.addFiles('timestamp_ms', [utc]), /Expected timestamp_ms/);
+  await assert.rejects(lake.addFiles('timestamptz', [whole]), /Expected timestamptz/);
+  assert.deepEqual(await lake.currentSnapshot(), before);
+  assert.deepEqual(await lake.planFiles('timestamp_s'), []);
+  await lake.addFiles('timestamp_s', [whole]);
+  await lake.addFiles('timestamp_ms', [fraction]);
+  await lake.addFiles('timestamptz', [utc]);
+  assert.deepEqual(await lake.read('timestamp_s'), [{ ts: -1000000n }]);
+  assert.deepEqual(await lake.read('timestamp_ms'), [{ ts: -1000n }]);
+  assert.deepEqual(await lake.read('timestamptz'), [{ ts: 3000n }]);
+});
 
 test('registration checks each typed partition key against file contents and preserves prior imports', async t => {
   const files = new Map();

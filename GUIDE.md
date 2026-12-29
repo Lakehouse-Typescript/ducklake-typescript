@@ -92,6 +92,7 @@ to address a schema or nested schema. Match row object keys to the column names.
 | `addColumn`, `renameColumn`, `dropColumn`, `setDefault`, `promoteColumn` | Evolve the schema by field ID. Initial defaults fill older files. Current defaults apply to new rows. Promote a null column to a scalar, widen integers within the same sign or widen float32 to float64. |
 | `setPartitioning(name, keys)` | Group future writes by column or calendar keys. Use an empty array for unpartitioned writes. |
 | `append(name, rows)` | Write one Parquet file per partition in this batch. Pass `{ inline: true }` to store a small batch directly in SQL. |
+| `appendStream(name, rows, options)` | [Stream a cursor](#streaming-appends) into Parquet files in one snapshot. |
 | `addFiles(name, paths, options)` | [Register Parquet files](#register-parquet-files) in partitioned and unpartitioned tables. Pass `readLimits` and `signal` to control validation. |
 | `delete(name, predicate)`, `update(name, predicate, patch)` | Use synchronous callbacks. Return a boolean from the predicate and a partial row from the patch. Updates preserve logical row IDs. |
 | `read(name, options)`, `scan(name, options)` | Return an array or an async iterator. Both accept `snapshot`, `columns`, `limit` and `where`. Equality objects combine keys with AND and prune files using typed statistics. A predicate evaluates each row. |
@@ -100,12 +101,44 @@ to address a schema or nested schema. Match row object keys to the column names.
 | `snapshots()`, `currentSnapshot()` | Inspect snapshot IDs, times, counters, change summaries and commit details. |
 
 Pass `{ snapshot: id }` or `{ snapshot: date }` for time travel on reads and
-catalog listings. A date selects the last commit at or before that instant.
+catalog listings. A date selects the last commit at or before that instant,
+including when a writer records microseconds. `Snapshot.time` has JavaScript's
+millisecond precision. Use the snapshot ID to select an exact version when
+several commits share a millisecond.
 
 Promoting `float32` to `float64` preserves the original binary values. For
 example, filter for an earlier FLOAT reading with `{ where: { value: Math.fround(0.1) } }`
 and a new DOUBLE reading with `{ where: { value: 0.1 } }`. File and table
 statistics retain the precision of each reading.
+
+## Streaming appends
+
+Pass an async or synchronous iterable of row objects to `appendStream`. For
+example, a `mysql-protocol` cursor can feed a table with a `uint64` order ID,
+a `decimal(28,4)` price and a `blob` receipt.
+
+```ts
+const source = client.queryStream<{ id: bigint, price: string, receipt: Buffer }>(
+  'SELECT id, price, receipt FROM orders ORDER BY id',
+  { signal },
+)
+const snapshot = await lake.appendStream('orders', source, {
+  batchSize: 4096, signal, expectedSnapshot: previous.id, message: 'Import orders',
+})
+```
+
+DuckLake copies each row as it arrives, including the visible bytes of a
+reused buffer. Each batch holds up to `batchSize` rows (default 8192) across
+all partitions. The writer finishes one file per populated partition before
+requesting the next batch. File paths stay available for rollback through commit.
+Use a smaller batch for wide rows and a larger one for many small partitions.
+
+The catalog write transaction stays open while the source runs. Use an
+independent source connection. Pass the same signal to the source to interrupt
+a pending read. DuckLake checks it between rows and file writes. A source error,
+an invalid row or cancellation rolls back the import and cleans up staged files.
+An empty stream leaves the snapshot unchanged. Use `tx.appendStream` inside
+`lake.transaction` to publish the rows together with other changes.
 
 ## Register Parquet files
 
@@ -114,6 +147,11 @@ importer matches scalar fields by name and type, validates every row and
 computes column statistics as it reads. Local files and stores with
 `openRangeSource` stream one row group at a time. Keep the files available
 at their original paths so earlier snapshots can read them too.
+
+Legacy Parquet `TIME_MILLIS` and `TIME_MICROS` fields map to `time`.
+DuckLake reads converted-only `TIMESTAMP_MILLIS` and `TIMESTAMP_MICROS`
+as local timestamps. Explicit logical annotations take precedence, including
+the UTC flag. A `timestamp_s` column accepts values aligned to whole seconds.
 
 For a partitioned table, include the partition columns in each file. The
 importer applies the table's current transforms to the rows as it reads them.

@@ -1,14 +1,12 @@
-# DuckLake TypeScript — Parquet tables and snapshot transactions
+# DuckLake TypeScript
 
-Read and write [DuckLake 1.1](https://ducklake.select/docs/stable/specification/introduction) tables from Node.js with SQLite or PostgreSQL catalogs. Use TypeScript to evolve schemas and query snapshots. [Parquet TypeScript](https://www.npmjs.com/package/parquet-typescript) encodes data files and position deletes.
+Read and write [DuckLake 1.1](https://ducklake.select/docs/stable/specification/introduction) tables in Node.js. A SQLite or PostgreSQL catalog tracks snapshots and schema changes. [Parquet TypeScript](https://www.npmjs.com/package/parquet-typescript) writes the data files and records which row positions to delete.
 
 Node.js 22.18+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/ducklake-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/ducklake-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-Use [streaming scans](GUIDE.md#streaming-scans) to read selected columns from local files or [object storage](GUIDE.md#object-storage). A limit or an early exit releases the open data and delete readers.
-
 ## Quick start
 
-In this checkout, the [orders example](examples/orders.ts) creates a temporary catalog, commits two orders, deletes one and prints both versions.
+The [orders example](examples/orders.ts) creates a temporary catalog and commits orders for Oslo and Paris. Run it from the repository root to compare the snapshots before and after it deletes the Oslo order.
 
 ```sh
 npm ci
@@ -16,7 +14,11 @@ npm run build
 node examples/orders.ts
 ```
 
-To keep the snapshots on disk, save this as `shop.mts` in the built checkout and run `node shop.mts`. The example creates `shop.sqlite` on its first run. Use a fresh path each time you create the table.
+You’ll see both cities under `original` and just Paris under `current`.
+
+### Keep snapshots on disk
+
+This time, update the Oslo order and keep both versions on disk. Save the code as `shop.mts` in the repository root and run `node shop.mts`. It creates `shop.sqlite`, so choose a fresh path each time you create the table.
 
 ```ts
 import { DuckLake } from 'ducklake-typescript';
@@ -46,7 +48,11 @@ try {
 }
 ```
 
-The first snapshot keeps the Oslo amount at `12.50`. The latest snapshot shows `15.00`. Reopen the same SQLite file to query the saved versions.
+Pass `snapshot: first.id` to read the original `12.50` amount. Leave it out to get the updated `15.00`. You can reopen the same SQLite file later to query either version.
+
+## Work with Parquet files
+
+Use [streaming scans](GUIDE.md#streaming-scans) to read selected columns from local files or [object storage](GUIDE.md#object-storage). A limit or an early exit releases the open data and delete readers.
 
 Already have Parquet files? [Register them in place](GUIDE.md#register-parquet-files) with `addFiles`. For the table above, each file can contain orders from one city.
 

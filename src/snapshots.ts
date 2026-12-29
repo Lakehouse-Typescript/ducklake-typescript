@@ -36,8 +36,24 @@ export async function history(sql: SqlSession) {
 
 export async function snapshot(sql: SqlSession, at?: number | Date): Promise<Snapshot> {
   if (at instanceof Date) {
-    const found = (await history(sql)).findLast(s => s.time <= at);
-    if (found) return found;
+    if (!Number.isFinite(at.getTime())) throw new Error('Invalid snapshot date');
+    if (sql.dialect === 'postgres') {
+      // Compare TIMESTAMPTZ before the driver converts it to a millisecond Date.
+      const [row] = await sql.all<SnapshotRow>(select +
+        ' WHERE s.snapshot_time <= ? ORDER BY s.snapshot_id DESC LIMIT 1', at.toISOString());
+      if (row) return fromRow(row);
+    } else {
+      // SQLite catalogs mix UTC offsets and timestamp layouts. Date handles
+      // those offsets, but a nonzero fraction after the third digit breaks a tie.
+      const rows = await sql.all<SnapshotRow>(select + ' ORDER BY s.snapshot_id DESC');
+      for (const row of rows) {
+        const found = fromRow(row);
+        if (found.time > at) continue;
+        if (found.time.getTime() === at.getTime() && typeof row.snapshot_time === 'string'
+          && /\.\d{3}\d*[1-9]/.test(row.snapshot_time)) continue;
+        return found;
+      }
+    }
   } else {
     if (at !== undefined && (!Number.isSafeInteger(at) || at < 0)) throw new Error('Invalid snapshot id');
     const [row] = at === undefined

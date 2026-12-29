@@ -33,7 +33,8 @@ export function partitionKeys(entry: Table) {
 // DuckLake stores calendar components and epoch offsets as decimal text. A
 // negative sub-millisecond timestamp still belongs to the preceding UTC hour.
 function partitionValue(type: DataType, value: Value, transform: string): string | null {
-  if (transform === 'identity') return formatLiteral(type, value);
+  // Signed zeros compare equal and belong to the same identity partition.
+  if (transform === 'identity') return formatLiteral(type, value === 0 ? 0 : value);
   if (value === null) return null;
   let hour: number;
   if (typeof value === 'number') {

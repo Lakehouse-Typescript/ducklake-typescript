@@ -145,7 +145,60 @@ async function postgresPool(t) {
   return pool;
 }
 
+async function snapshotCutoffs(catalog) {
+  const { DuckLake } = await import('../dist/index.js');
+  const directory = await mkdtemp(join(tmpdir(), 'ducklake-cutoffs-'));
+  const lake = await DuckLake.open({ catalog, dataPath: directory });
+  try {
+    await lake.createTable('orders', [{ name: 'id', type: 'int32' }]);
+    for (let id = 1; id <= 5; id++) await lake.append('orders', [{ id }], { inline: id === 2 });
+    await lake.renameTable('orders', 'renamed');
+    // Other writers can commit several changes within one JavaScript millisecond.
+    const times = [
+      '1969-12-30 23:59:59+00',
+      '1969-12-31T18:59:59.998000-05:00',
+      '1970-01-01 05:29:59.999000+05:30',
+      '1969-12-31 18:59:59.999001-05',
+      '1969-12-31 23:59:59.999999+00',
+      '2030-01-01T00:00:00.123Z',
+      '2030-01-01 01:00:00.123100+01',
+      '2030-01-01 00:00:00.123789+00',
+    ];
+    await catalog.transaction('write', async sql => {
+      for (const [id, time] of times.entries()) {
+        await sql.run('UPDATE ducklake_snapshot SET snapshot_time = ? WHERE snapshot_id = ?', time, id);
+      }
+    });
+
+    const ids = rows => rows.map(row => row.id).sort();
+    const at = { snapshot: new Date('2030-01-01T00:00:00.123Z') };
+    assert.deepEqual(await lake.read('orders', { snapshot: new Date(-2) }), []);
+    assert.deepEqual(await lake.read('orders', { snapshot: new Date(-1) }), [{ id: 1 }]);
+    assert.deepEqual(ids(await lake.read('orders', { snapshot: new Date(0) })), [1, 2, 3]);
+    assert.deepEqual((await lake.listTables('main', at)).map(table => table.name), ['orders']);
+    assert.equal((await lake.planFiles('orders', at)).length, 3);
+    assert.deepEqual(ids(await Array.fromAsync(lake.scan('orders', at))), [1, 2, 3, 4]);
+    await lake.transaction(async tx => {
+      assert.deepEqual(ids(await tx.read('orders', at)), [1, 2, 3, 4]);
+      assert.deepEqual(ids(await tx.read('orders', { snapshot: 6 })), [1, 2, 3, 4, 5]);
+    });
+    const after = { snapshot: new Date('2030-01-01T00:00:00.124Z') };
+    assert.deepEqual(ids(await lake.read('renamed', after)), [1, 2, 3, 4, 5]);
+  } finally {
+    await lake.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test('SQLite time travel excludes later commits within the same millisecond', async () => {
+  await snapshotCutoffs(new SQLiteCatalog(':memory:'));
+});
+
 if (process.env.DUCKLAKE_TEST_POSTGRES) {
+  test('PostgreSQL time travel excludes later commits within the same millisecond', async t => {
+    await snapshotCutoffs(new PostgreSQLCatalog(await postgresPool(t)));
+  });
+
   test('PostgreSQL widens short FLOAT bounds on Parquet files and table statistics', async t => {
     const { DuckLake } = await import('../dist/index.js');
     const pool = await postgresPool(t);

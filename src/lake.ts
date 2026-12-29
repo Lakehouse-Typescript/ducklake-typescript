@@ -9,14 +9,17 @@ import { Commit, history, snapshot, type Context } from './snapshots.js';
 import { CommitOutcomeUnknownError, SQLiteCatalog, type SqlCatalog } from './sql.js';
 import { LocalFileStore, rootPath, type FileStore } from './storage.js';
 import type {
-  AddFilesOptions, AppendOptions, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
+  AddFilesOptions, AppendOptions, AppendStreamOptions, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
   PartitionKey, Predicate, ReadOptions, Snapshot, Table,
 } from './types.js';
 import { copyRow, copyValue, observePromises, type DataType, type Row, type Value } from './values.js';
-import { append, modify, type Update } from './write.js';
+import { append, appendStream, modify, type Update } from './write.js';
 
 type Read = <T>(at: AtSnapshot, work: (ctx: Context) => Promise<T>) => Promise<T>;
 type Write<T> = (options: CommitOptions, work: (tx: Commit) => Promise<void>) => Promise<T>;
+
+// A source awaiting a query queued behind its own append would wait forever.
+const streaming = new AsyncLocalStorage<Commit>();
 
 function copyColumn({ name, type, nullable, default: value }: ColumnDefinition): ColumnDefinition {
   return { name, type, nullable, default: copyValue(value ?? null) };
@@ -131,6 +134,17 @@ class Operations<Result> {
     }, (tx, input) => append(tx, name, input.batch, input.inline));
   }
 
+  /** Pull rows in bounded batches and publish the Parquet files together in a single snapshot. */
+  appendStream<T extends object & { [K in keyof T]: Value }>(
+    name: string, rows: AsyncIterable<T> | Iterable<T>, options: AppendStreamOptions = {},
+  ) {
+    return this.submit(() => {
+      const { batchSize = 8192, signal, ...commit } = options;
+      if (!Number.isSafeInteger(batchSize) || batchSize <= 0) throw new RangeError('Expected a positive integer batchSize');
+      return [commit, { batchSize, signal }];
+    }, (tx, input) => streaming.run(tx, appendStream, tx, name, rows, input.batchSize, input.signal));
+  }
+
   addFiles(name: string, paths: readonly string[], options: AddFilesOptions = {}) {
     return this.submit(() => {
       const { signal, readLimits, ...commit } = options;
@@ -159,6 +173,7 @@ async function execute(tx: Commit, work: (session: Transaction) => Promise<void>
   let pending = Promise.resolve();
   function enqueue<T>(operation: () => Promise<T>) {
     if (!active) return Promise.reject(new Error('DuckLake transaction has ended'));
+    if (streaming.getStore() === tx) return Promise.reject(new Error('Use an independent source for appendStream'));
     const result = pending.then(operation);
     pending = result.then(() => {});
     pending.catch(() => {});

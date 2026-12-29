@@ -62,6 +62,13 @@ export interface AppendOptions extends CommitOptions {
   inline?: boolean;
 }
 
+export interface AppendStreamOptions extends CommitOptions {
+  /** Maximum number of rows grouped into Parquet files at once. Default 8192. */
+  batchSize?: number;
+  /** Checked between rows and file writes. Pass this signal to the source as well. */
+  signal?: AbortSignal;
+}
+
 export type PartitionTransform = 'identity' | 'year' | 'month' | 'day' | 'hour'
   | 'epoch_year' | 'epoch_month' | 'epoch_day' | 'epoch_hour';
 export type PartitionKey = string | { column: string; transform: PartitionTransform };

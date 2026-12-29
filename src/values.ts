@@ -262,6 +262,7 @@ export function formatLiteral(type: DataType, value: Value): string | null {
   }
   if (value === Infinity) return 'inf';
   if (value === -Infinity) return '-inf';
+  if (type.startsWith('float') && Object.is(value, -0)) return '-0';
   return String(value);
 }
 

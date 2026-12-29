@@ -10,10 +10,10 @@ import type { DataFile, Predicate, Table } from './types.js';
 import { partitionKeys } from './partition.js';
 import { callWithRow, copyRow, normalizeValue, type Row } from './values.js';
 
-function normalize(entry: Table, input: Row) {
+function normalize(entry: Table, input: Row, names: Set<string>) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected a row object');
   for (const key of Object.keys(input)) {
-    if (!entry.columns.some(c => c.name === key)) throw new Error(`Unknown column: ${key}`);
+    if (!names.has(key)) throw new Error(`Unknown column: ${key}`);
   }
   return Object.fromEntries(entry.columns.map(col => {
     const value = Object.hasOwn(input, col.name) ? normalizeValue(col.type, input[col.name]) : col.defaultValue;
@@ -28,41 +28,76 @@ interface Batch {
   ids: number[];
 }
 
-function partition(entry: Table, rows: readonly Row[], rowIds?: number[]) {
+async function parquetWriter(tx: Commit, entry: Table, signal?: AbortSignal) {
+  const stats = await tableStats(tx, entry.id);
+  const names = new Set(entry.columns.map(c => c.name));
   const groups = new Map<string, Batch>();
   const keys = partitionKeys(entry);
-  for (const [index, input] of rows.entries()) {
-    const row = normalize(entry, input);
+  function add(input: Row, rowId?: number) {
+    const row = normalize(entry, input, names);
     const values = keys.map(key => key(row));
-    const key = JSON.stringify(values);
+    const key = keys.length ? JSON.stringify(values) : '';
     let batch = groups.get(key);
     if (!batch) groups.set(key, batch = { keys: values, rows: [], ids: [] });
     batch.rows.push(row);
-    if (rowIds) batch.ids.push(rowIds[index]);
+    if (rowId !== undefined) batch.ids.push(rowId);
   }
-  return groups.values();
+
+  async function flush() {
+    for (const batch of groups.values()) {
+      signal?.throwIfAborted();
+      const data = await encodeData(entry.columns, batch.rows, batch.ids.length ? batch.ids : undefined);
+      const dir = batch.keys.map((val, i) => encodeURIComponent(
+        entry.transforms[i] === 'identity' ? entry.partitionBy[i] : entry.transforms[i]) + '='
+        + encodeURIComponent(val ?? '__HIVE_DEFAULT_PARTITION__') + '/').join('');
+      const path = dir + 'ducklake-' + randomUUID() + '.parquet';
+      signal?.throwIfAborted();
+      await tx.write(childPath(entry.path, path, true), data.bytes);
+      await register(tx, entry, stats, path, batch.rows.length, data, batch.keys);
+      signal?.throwIfAborted();
+    }
+    groups.clear();
+  }
+
+  async function finish() {
+    await flush();
+    await saveStats(tx, entry.id, stats);
+    signal?.throwIfAborted();
+    tx.changes.add('inserted_into_table:' + entry.id);
+  }
+  return { add, flush, finish };
 }
 
 async function insert(tx: Commit, entry: Table, rows: readonly Row[], rowIds?: number[]) {
   if (!rows.length) return;
-  const stats = await tableStats(tx, entry.id);
-  for (const batch of partition(entry, rows, rowIds)) {
-    const data = await encodeData(entry.columns, batch.rows, rowIds ? batch.ids : undefined);
-    const dir = batch.keys.map((val, i) => encodeURIComponent(
-      entry.transforms[i] === 'identity' ? entry.partitionBy[i] : entry.transforms[i]) + '='
-      + encodeURIComponent(val ?? '__HIVE_DEFAULT_PARTITION__') + '/').join('');
-    const path = dir + 'ducklake-' + randomUUID() + '.parquet';
-    await tx.write(childPath(entry.path, path, true), data.bytes);
-    await register(tx, entry, stats, path, batch.rows.length, data, batch.keys);
-  }
-  await saveStats(tx, entry.id, stats);
-  tx.changes.add('inserted_into_table:' + entry.id);
+  const writer = await parquetWriter(tx, entry);
+  for (const [i, row] of rows.entries()) writer.add(row, rowIds?.[i]);
+  await writer.finish();
 }
 
 export async function append(tx: Commit, name: string, rows: readonly Row[], inlined = false) {
   const entry = await table(tx, name);
-  if (inlined && rows.length) return inline(tx, entry, rows.map(row => normalize(entry, row)));
+  if (inlined && rows.length) {
+    const names = new Set(entry.columns.map(c => c.name));
+    return inline(tx, entry, rows.map(row => normalize(entry, row, names)));
+  }
   await insert(tx, entry, rows);
+}
+
+export async function appendStream(tx: Commit, name: string, rows: AsyncIterable<Row> | Iterable<Row>,
+  batchSize: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const writer = await parquetWriter(tx, await table(tx, name), signal);
+  signal?.throwIfAborted();
+  let count = 0;
+  for await (const row of rows) {
+    signal?.throwIfAborted();
+    writer.add(copyRow(row));
+    if (++count % batchSize === 0) await writer.flush();
+    signal?.throwIfAborted();
+  }
+  signal?.throwIfAborted();
+  if (count) await writer.finish();
 }
 
 async function markDeleted(tx: Commit, entry: Table, file: DataFile, positions: number[]) {
