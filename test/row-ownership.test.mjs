@@ -22,6 +22,24 @@ const byId = (a, b) => a.id - b.id;
 
 for (const inline of [false, true]) {
   const mode = inline ? 'inline' : 'Parquet';
+  test(mode + ' invalid rows and equality filters preserve the previous snapshot', async t => {
+    const lake = await open(t);
+    await lake.createTable('items', [{ ...id, nullable: true }, { name: 'region', type: 'varchar', default: 'EU' }]);
+    const first = await lake.append('items', [{ id: 1 }, { id: 2, region: 'US' }], { inline });
+    for (const input of [new Map([['id', 1]]), new Set([1]), new Date(), Promise.resolve({ id: 1 }),
+      Object.create({ id: 1 }), { [Symbol('id')]: 1 }, [], new Uint8Array()]) {
+      await assert.rejects(lake.append('items', [{ id: 3 }, input], { inline }), TypeError);
+      await assert.rejects(lake.read('items', { where: input }), TypeError);
+      await assert.rejects(lake.planFiles('items', { where: input }), TypeError);
+      await assert.rejects(lake.scan('items', { where: input }).next(), TypeError);
+    }
+    assert.deepEqual(await lake.currentSnapshot(), first);
+    const where = Object.defineProperty(Object.create(null), 'id', { value: 2 });
+    assert.deepEqual(await lake.read('items', { where }), [{ id: 2, region: 'US' }]);
+    await lake.update('items', row => row.id === 2, () => Object.defineProperty({}, 'region', { value: 'UK' }));
+    assert.deepEqual((await lake.read('items')).sort(byId), [{ id: 1, region: 'EU' }, { id: 2, region: 'UK' }]);
+  });
+
   test(mode + ' appends capture the batch, rows and byte views as submitted', async t => {
     const lake = await open(t);
     await lake.createTable('items', [id, blob]);
@@ -135,5 +153,21 @@ test('a failed row capture aborts the whole transaction even when caught', async
     await tx.append('items', [{ id: 1 }]);
     await assert.rejects(tx.append('items', [{ get id() { throw new Error('reading id'); } }]), /reading id/);
   }), /reading id/);
+  assert.deepEqual(await lake.read('items'), []);
+});
+
+test('a rejected asynchronous batch and caught filter errors leave the transaction unchanged', async t => {
+  const lake = await open(t);
+  await lake.createTable('items', [{ ...id, nullable: true }]);
+  const original = await lake.currentSnapshot();
+  await assert.rejects(lake.append('items', Promise.reject(new Error('batch'))), /array of rows/);
+  await assert.rejects(lake.append('items', [
+    Promise.reject(new Error('first')), Promise.reject(new Error('next')), { id: Promise.reject(new Error('id')) },
+  ]), TypeError);
+  await assert.rejects(lake.transaction(async tx => {
+    await tx.append('items', [{ id: 1 }]);
+    await assert.rejects(tx.read('items', { where: new Map([['id', 1]]) }), TypeError);
+  }), TypeError);
+  assert.deepEqual(await lake.currentSnapshot(), original);
   assert.deepEqual(await lake.read('items'), []);
 });

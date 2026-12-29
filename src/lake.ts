@@ -12,7 +12,7 @@ import type {
   AddFilesOptions, AppendOptions, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
   PartitionKey, Predicate, ReadOptions, Snapshot, Table,
 } from './types.js';
-import { copyRow, copyValue, type DataType, type Row, type Value } from './values.js';
+import { copyRow, copyValue, observePromises, type DataType, type Row, type Value } from './values.js';
 import { append, modify, type Update } from './write.js';
 
 type Read = <T>(at: AtSnapshot, work: (ctx: Context) => Promise<T>) => Promise<T>;
@@ -26,7 +26,7 @@ function copyRead({ snapshot, where, columns, limit, readLimits, signal }: ReadO
   return {
     snapshot: snapshot instanceof Date ? new Date(snapshot) : snapshot,
     where: typeof where === 'function' || where === undefined ? where :
-      Object.fromEntries(Object.entries(where).map(([key, value]) => [key, copyValue(value)])),
+      copyRow(where, 'Expected a plain equality filter or a predicate'),
     columns: columns?.slice(), limit, readLimits: readLimits && { ...readLimits }, signal,
   };
 }
@@ -121,8 +121,13 @@ class Operations<Result> {
   append(name: string, rows: readonly Row[], options: AppendOptions = {}) {
     return this.submit(() => {
       const { inline, ...commit } = options;
-      if (!Array.isArray(rows)) throw new TypeError('Expected an array of rows');
-      return [commit, { inline, batch: Array.from(rows, row => copyRow(row)) }];
+      try {
+        if (!Array.isArray(rows)) throw new TypeError('Expected an array of rows');
+        return [commit, { inline, batch: Array.from(rows, row => copyRow(row)) }];
+      } catch (error) {
+        observePromises(rows, 2);
+        throw error;
+      }
     }, (tx, input) => append(tx, name, input.batch, input.inline));
   }
 

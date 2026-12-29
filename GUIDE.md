@@ -199,6 +199,9 @@ date, read limits and commit details. A streaming `scan` captures these inputs
 on its first iteration. Callbacks run as rows arrive, and an `AbortSignal`
 stays connected for the duration of the operation.
 
+Use plain objects with string column names for rows, equality filters and
+update patches. All own string fields count, including non-enumerable fields.
+Resolve asynchronous rows first with `await lake.append('orders', await Promise.all(pendingRows))`.
 `append` captures the submitted rows and their binary values immediately.
 You can reuse a batch or a byte buffer after the call. Predicates and update
 callbacks each receive an independent copy of the original row, including

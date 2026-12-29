@@ -92,10 +92,7 @@ export async function modify(tx: Commit, name: string, predicate: Predicate, upd
     if (!update) return;
     const expected = 'An update must return a row or partial row';
     const patch = callWithRow(update, row, expected);
-    if (!patch || typeof patch !== 'object') throw new TypeError(expected);
-    const prototype = Object.getPrototypeOf(patch);
-    if (prototype !== Object.prototype && prototype !== null) throw new TypeError(expected);
-    replacements.push(copyRow(row, patch));
+    replacements.push({ ...row, ...copyRow(patch, expected) });
     ids.push(id);
   }
   for (const file of files) {

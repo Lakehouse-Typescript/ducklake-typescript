@@ -1,3 +1,5 @@
+import { isPromise } from 'node:util/types';
+
 const primitiveTypes = [
   'boolean', 'null', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64',
   'float32', 'float64', 'varchar', 'json', 'uuid', 'blob', 'date', 'time',
@@ -10,6 +12,10 @@ export type Row = Record<string, Value>;
 
 // Blob views, including Buffer slices, are the only mutable scalar values.
 export function copyValue(value: Value): Value {
+  if (isPromise(value)) {
+    void Promise.prototype.then.call(value, undefined, () => {});
+    throw new TypeError('Resolve the column value before submitting the row');
+  }
   return value instanceof Uint8Array ? new Uint8Array(value) : value;
 }
 
@@ -26,17 +32,37 @@ export function callWithRow<T>(callback: (row: Readonly<Row>) => T, row: Readonl
   return result;
 }
 
-export function copyRow(input: Row, patch?: Row): Row {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected a row object');
-  const row: Row = Object.create(null);
-  // Normalization looks up schema fields by ownership, including hidden ones.
-  for (const key of Object.getOwnPropertyNames(input)) {
-    const value = copyValue(input[key]);
-    if (Object.prototype.propertyIsEnumerable.call(input, key)) row[key] = value;
-    else Object.defineProperty(row, key, { value, writable: true });
+// A failed batch may still contain pending rows or cells. Observe native
+// promises in the remaining inputs without running application getters.
+export function observePromises(input: unknown, depth: number) {
+  if (!input || typeof input !== 'object' || ArrayBuffer.isView(input)) return;
+  try {
+    if (isPromise(input)) void Promise.prototype.then.call(input, undefined, () => {});
+    else if (depth) for (const key of Reflect.ownKeys(input)) {
+      const property = Object.getOwnPropertyDescriptor(input, key);
+      if (property && 'value' in property) observePromises(property.value, depth - 1);
+    }
+  } catch {
+    // Preserve the original error if a proxy refuses inspection.
   }
-  if (patch) for (const key of Object.keys(patch)) row[key] = copyValue(patch[key]);
-  return row;
+}
+
+export function copyRow(input: Readonly<Row>, expected = 'Expected a plain row object'): Row {
+  try {
+    if (!input || typeof input !== 'object') throw new TypeError(expected);
+    const prototype = Object.getPrototypeOf(input);
+    if (prototype !== Object.prototype && prototype !== null) throw new TypeError(expected);
+    const row: Row = Object.create(null);
+    // Capture every own field, including hidden columns, so a filter cannot become empty.
+    for (const key of Reflect.ownKeys(input)) {
+      if (typeof key !== 'string') throw new TypeError(expected + ' with string column names');
+      row[key] = copyValue(input[key]);
+    }
+    return row;
+  } catch (error) {
+    observePromises(input, 1);
+    throw error;
+  }
 }
 
 export interface Column {
