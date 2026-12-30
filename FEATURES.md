@@ -14,5 +14,6 @@
 
 ## Read a snapshot
 
+- [Pin a table](GUIDE.md#pinned-scans) to reuse its schema and snapshot across several queries.
 - Use `read` to collect rows or [stream a scan](GUIDE.md#streaming-scans) with a column selection, filter and row limit.
 - Read exact decimal amounts as strings and 64-bit integers as `bigint` with the [TypeScript value mappings](GUIDE.md#values-and-compatibility).

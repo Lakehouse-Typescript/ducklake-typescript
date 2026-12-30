@@ -305,3 +305,44 @@ test('inline positions page on demand and merge with Parquet deletes by physical
   await lake.update('events', row => row.id <= 1, () => ({ label: 'kept' }));
   assert.deepEqual(await lake.read('events', { where: { label: 'kept' } }), [{ id: 1, label: 'kept' }]);
 });
+
+test('pinned tables bind schema and snapshot once, deferring range I/O until each scan', async t => {
+  const { storage, opened, closed } = remote();
+  const lake = await fixture(t, storage);
+  await lake.append('events', [{ id: 1, label: 'Oslo' }, { id: 2, label: 'Tokyo' }]);
+  const commit = await lake.append('events', [{ id: 3, label: null }], { inline: true });
+  const pinned = await lake.pinTable('events');
+  assert.equal(pinned.snapshotId, commit.id);
+  assert.deepEqual(pinned.columns.map(f => f.name), ['id', 'label']);
+  assert.throws(() => { pinned.columns[0].name = 'renamed'; }, TypeError);
+  assert.deepEqual(opened, []);
+  const byId = (a, b) => a.id - b.id;
+  const limited = await Array.fromAsync(pinned.scan({ columns: ['id'], limit: 1 }));
+  assert.deepEqual(limited, [{ id: 1 }]);
+  assert.deepEqual(closed, opened);
+  assert.equal(opened.length, 1);
+  await lake.delete('events', row => row.id === 2);
+  await lake.renameColumn('events', 'label', 'city');
+  await lake.renameTable('events', 'places');
+  await lake.createTable('events', fields);
+  const current = await lake.pinTable('events');
+  assert.notEqual(current.tableId, pinned.tableId);
+  assert.deepEqual(await current.read(), []);
+  const all = await Array.fromAsync(pinned);
+  assert.deepEqual(all.sort(byId), [{ id: 1, label: 'Oslo' }, { id: 2, label: 'Tokyo' }, { id: 3, label: null }]);
+  // An accidental JavaScript override must keep the schema and the data together.
+  assert.deepEqual(await pinned.read({ snapshot: current.snapshotId, columns: ['label'], where: { id: 2 } }),
+    [{ label: 'Tokyo' }]);
+  const old = await lake.pinTable('events', { snapshot: commit.id });
+  assert.deepEqual((await old.read()).sort(byId), all);
+  const renamed = await lake.pinTable('places');
+  assert.deepEqual((await renamed.read()).sort(byId), [{ id: 1, city: 'Oslo' }, { id: 3, city: null }]);
+  const controller = new AbortController();
+  const cursor = pinned.scan({ signal: controller.signal });
+  assert.equal((await cursor.next()).value.id, 1);
+  controller.abort(new Error('cancel report'));
+  await assert.rejects(cursor.next(), /cancel report/);
+  assert.deepEqual(closed, opened);
+  assert.deepEqual(await pinned.read({ columns: [], limit: 2 }), [{}, {}]);
+  assert.deepEqual(closed, opened);
+});

@@ -98,6 +98,15 @@ export interface AtSnapshot {
   snapshot?: number | Date;
 }
 
+/** A reusable table scan. The catalog and storage stay owned by the open DuckLake. */
+export interface PinnedTable extends AsyncIterable<Row> {
+  readonly snapshotId: number;
+  readonly tableId: number;
+  readonly columns: readonly Readonly<Pick<Column, 'id' | 'name' | 'type' | 'nullable'>>[];
+  scan(options?: Omit<ReadOptions, 'snapshot'>): AsyncGenerator<Row>;
+  read(options?: Omit<ReadOptions, 'snapshot'>): Promise<Row[]>;
+}
+
 export type Predicate = (row: Readonly<Row>) => boolean;
 
 export interface ScanReadLimits extends ParquetReadLimits { rowGroupBytes?: number }

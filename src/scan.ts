@@ -252,9 +252,9 @@ export function matches(predicate: Predicate, row: Row): boolean {
   return result;
 }
 
-export async function plan(ctx: Context, name: string, options: ReadOptions, includeInline = true, catalog?: SqlCatalog) {
+export async function plan(ctx: Context, source: string | Table, options: ReadOptions, includeInline = true, catalog?: SqlCatalog) {
   options.signal?.throwIfAborted();
-  const entry = await table(ctx, name);
+  const entry = typeof source === 'string' ? await table(ctx, source) : source;
   const { where, limit } = options;
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) throw new Error('Invalid row limit');
   const projection = options.columns?.map(key => lookup(entry.columns, key, 'Column').name);

@@ -11,7 +11,7 @@ import { CommitOutcomeUnknownError, SQLiteCatalog, type SqlCatalog } from './sql
 import { LocalFileStore, rootPath, type FileStore } from './storage.js';
 import type {
   AddFilesOptions, AppendOptions, AppendStreamOptions, ArrowInput, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
-  PartitionKey, Predicate, ReadOptions, Snapshot, Table,
+  PartitionKey, PinnedTable, Predicate, ReadOptions, Snapshot, Table,
 } from './types.js';
 import { copyRow, copyValue, observePromises, type DataType, type Row, type Value } from './values.js';
 import { append, appendArrow, appendStream, modify, type Update } from './write.js';
@@ -307,6 +307,24 @@ export class DuckLake extends Operations<Snapshot> {
 
   stats(name: string) {
     return this.view({}, async ctx => catalog.tableStats(ctx, (await catalog.table(ctx, name)).id));
+  }
+
+  /** Resolve the name and schema together. File selection stays lazy for each projection. */
+  async pinTable(name: string, at: AtSnapshot = {}): Promise<PinnedTable> {
+    const { entry, snapshotId } = await this.inspect(at, async ctx => ({
+      entry: await catalog.table(ctx, name), snapshotId: ctx.id,
+    }));
+    const columns = entry.columns.map(({ id, name, type, nullable }) => Object.freeze({ id, name, type, nullable }));
+    const prepare = (options: Omit<ReadOptions, 'snapshot'>) =>
+      this.inspect({ ...options, snapshot: snapshotId }, (ctx, input) => plan(ctx, entry, input, true, this.sql));
+    async function* scan(options: Omit<ReadOptions, 'snapshot'> = {}) {
+      yield* scanRows(await prepare(options));
+    }
+    return Object.freeze({
+      tableId: entry.id, snapshotId, columns: Object.freeze(columns), scan,
+      async read(options = {}) { return collect(await prepare(options)); },
+      [Symbol.asyncIterator]: scan,
+    });
   }
 
   /** Pin the metadata plan before starting file I/O. */

@@ -97,6 +97,7 @@ to address a schema or nested schema. Match row object keys to the column names.
 | `addFiles(name, paths, options)` | [Register Parquet files](#register-parquet-files) in partitioned and unpartitioned tables. Pass `readLimits` and `signal` to control validation. |
 | `delete(name, predicate)`, `update(name, predicate, patch)` | Use synchronous callbacks. Return a boolean from the predicate and a partial row from the patch. Updates preserve logical row IDs. |
 | `read(name, options)`, `scan(name, options)` | Return an array or an async iterator. Both accept `snapshot`, `columns`, `limit` and `where`. Equality objects combine keys with AND and prune files using typed statistics. A predicate evaluates each row. |
+| `pinTable(name, options)` | Resolve a table name, its columns and an exact snapshot together for repeated [pinned scans](#pinned-scans). |
 | `planFiles(name, options)` | List candidate Parquet files with partition values, row group counts, position deletes and mappings. Use `read` or `scan` to include the rows stored in SQL. |
 | `stats(name)` | Current physical record count, next row ID and data file bytes. Physical counts include rows marked by position deletes. |
 | `snapshots()`, `currentSnapshot()` | Inspect snapshot IDs, times, counters, change summaries and commit details. |
@@ -111,6 +112,25 @@ Promoting `float32` to `float64` preserves the original binary values. For
 example, filter for an earlier FLOAT reading with `{ where: { value: Math.fround(0.1) } }`
 and a new DOUBLE reading with `{ where: { value: 0.1 } }`. File and table
 statistics retain the precision of each reading.
+
+## Pinned scans
+
+When a report runs several queries, pin the table once so every query sees
+the same rows and column names. Each scan chooses its own projection, filter
+and limit. File reads start as the consumer requests rows.
+
+```ts
+const orders = await lake.pinTable('orders');
+console.log(orders.snapshotId, orders.columns.map(column => column.name));
+for await (const row of orders.scan({ columns: ['id'], limit: 10 })) {
+  console.log(row.id);
+}
+const oslo = await orders.read({ where: { city: 'Oslo' } });
+```
+
+Pass `{ snapshot: id }` or `{ snapshot: date }` as the second argument for
+a historical version. Keep the lake open and retain the snapshot while using
+the handle. Call `pinTable` again to include later commits.
 
 ## Arrow writes
 
