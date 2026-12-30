@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { arrowPartitions, bindArrow, type ArrowBatch } from './arrow.js';
 import { quote, table, tableStats } from './catalog.js';
-import { encodeData, encodeDeletes } from './parquet.js';
+import { encodeColumns, encodeData, encodeDeletes, type EncodedFile } from './parquet.js';
 import { matches, plan, readFileRows } from './scan.js';
 import type { Commit } from './snapshots.js';
 import { inline } from './inline.js';
@@ -43,18 +44,22 @@ async function parquetWriter(tx: Commit, entry: Table, signal?: AbortSignal) {
     if (rowId !== undefined) batch.ids.push(rowId);
   }
 
+  async function write(keys: (string | null)[], count: number, data: EncodedFile) {
+    const dir = keys.map((val, i) => encodeURIComponent(
+      entry.transforms[i] === 'identity' ? entry.partitionBy[i] : entry.transforms[i]) + '='
+      + encodeURIComponent(val ?? '__HIVE_DEFAULT_PARTITION__') + '/').join('');
+    const path = dir + 'ducklake-' + randomUUID() + '.parquet';
+    signal?.throwIfAborted();
+    await tx.write(childPath(entry.path, path, true), data.bytes);
+    await register(tx, entry, stats, path, count, data, keys);
+    signal?.throwIfAborted();
+  }
+
   async function flush() {
     for (const batch of groups.values()) {
       signal?.throwIfAborted();
       const data = await encodeData(entry.columns, batch.rows, batch.ids.length ? batch.ids : undefined);
-      const dir = batch.keys.map((val, i) => encodeURIComponent(
-        entry.transforms[i] === 'identity' ? entry.partitionBy[i] : entry.transforms[i]) + '='
-        + encodeURIComponent(val ?? '__HIVE_DEFAULT_PARTITION__') + '/').join('');
-      const path = dir + 'ducklake-' + randomUUID() + '.parquet';
-      signal?.throwIfAborted();
-      await tx.write(childPath(entry.path, path, true), data.bytes);
-      await register(tx, entry, stats, path, batch.rows.length, data, batch.keys);
-      signal?.throwIfAborted();
+      await write(batch.keys, batch.rows.length, data);
     }
     groups.clear();
   }
@@ -65,7 +70,7 @@ async function parquetWriter(tx: Commit, entry: Table, signal?: AbortSignal) {
     signal?.throwIfAborted();
     tx.changes.add('inserted_into_table:' + entry.id);
   }
-  return { add, flush, finish };
+  return { add, write, flush, finish };
 }
 
 async function insert(tx: Commit, entry: Table, rows: readonly Row[], rowIds?: number[]) {
@@ -82,6 +87,22 @@ export async function append(tx: Commit, name: string, rows: readonly Row[], inl
     return inline(tx, entry, rows.map(row => normalize(entry, row, names)));
   }
   await insert(tx, entry, rows);
+}
+
+export async function appendArrow(tx: Commit, name: string, batch: ArrowBatch, inlined = false) {
+  const entry = await table(tx, name);
+  const values = bindArrow(entry, batch);
+  if (!batch.length) { return; }
+  if (inlined) {
+    const rows = Array.from({ length: batch.length }, (_, i) =>
+      Object.fromEntries(entry.columns.map(({ name }, j) => [name, values[j][i]])));
+    return inline(tx, entry, rows);
+  }
+  const writer = await parquetWriter(tx, entry);
+  for (const group of arrowPartitions(entry, values, batch.length)) {
+    await writer.write(group.keys, group.length, encodeColumns(entry.columns, group.values));
+  }
+  await writer.finish();
 }
 
 export async function appendStream(tx: Commit, name: string, rows: AsyncIterable<Row> | Iterable<Row>,

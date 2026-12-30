@@ -57,6 +57,22 @@ export interface Table {
   transforms: string[];
 }
 
+/** Scalar table or record batch from arrow-typescript or Apache Arrow JS. */
+export interface ArrowInput {
+  readonly numRows: number;
+  readonly numCols: number;
+  readonly schema: { readonly fields: readonly {
+    readonly name: string;
+    readonly type: unknown;
+    readonly nullable: boolean;
+  }[] };
+  getChildAt(index: number): {
+    readonly type: unknown;
+    readonly length: number;
+    get(index: number): unknown;
+  } | null;
+}
+
 export interface AppendOptions extends CommitOptions {
   /** Store this batch in the SQL catalog, useful for small inserts. */
   inline?: boolean;

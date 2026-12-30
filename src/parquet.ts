@@ -147,7 +147,7 @@ export function statistics(field: Field, values: Value[]): ColumnStats {
   return stats.finish();
 }
 
-function encode(fields: Field[], values: Value[][]): EncodedFile {
+export function encodeColumns(fields: Field[], values: Value[][]): EncodedFile {
   const schema: Element[] = [{ name: 'ducklake', num_children: fields.length }];
   const properties: Record<string, string> = { 'write.parquet.compression-codec': 'snappy' };
   const stats: ColumnStats[] = [];
@@ -179,12 +179,12 @@ export async function encodeData(columns: Column[], rows: Row[], rowIds?: number
     fields.push({ id: ROW_ID, name: rowIdName, type: 'int64' });
     values.push(rowIds.map(id => BigInt(identifier(id, 'row id'))));
   }
-  return encode(fields, values);
+  return encodeColumns(fields, values);
 }
 
 export async function encodeDeletes(dataPath: string, positions: number[]): Promise<EncodedFile> {
   const sorted = [...new Set(positions)].sort((a, b) => a - b);
-  return encode([
+  return encodeColumns([
     { id: FILE_PATH, name: 'file_path', type: 'varchar' },
     { id: POSITION, name: 'pos', type: 'int64' },
   ], [sorted.map(() => dataPath), sorted.map(pos => BigInt(identifier(pos, 'position')))]);

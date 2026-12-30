@@ -29,8 +29,16 @@
     "test:reference": "npm run build && node scripts/reference.mjs",
     "test:postgres": "npm run build && DUCKLAKE_TEST_POSTGRES=1 node --test test/sql.test.mjs test/inline.test.mjs",
     "test:reference:postgres": "npm run build && node scripts/postgres-reference.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "lint": "node scripts/lint.mjs",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix"
   },
   "dependencies": { "parquet-typescript": ">=0.3.0" },
-  "devDependencies": { "@types/node": ">=22.18", "typescript": ">=5.9", "pg": ">=8" }
+  "devDependencies": {
+    "@types/node": ">=22.18",
+    "oxlint": ">=1.95.0",
+    "typescript": ">=5.9",
+    "pg": ">=8"
+  }
 }

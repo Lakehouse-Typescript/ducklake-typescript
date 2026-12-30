@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { access } from 'node:fs/promises';
+import { captureArrow } from './arrow.js';
 import { addFiles } from './files.js';
 import * as catalog from './catalog.js';
 import * as ddl from './ddl.js';
@@ -9,11 +10,11 @@ import { Commit, history, snapshot, type Context } from './snapshots.js';
 import { CommitOutcomeUnknownError, SQLiteCatalog, type SqlCatalog } from './sql.js';
 import { LocalFileStore, rootPath, type FileStore } from './storage.js';
 import type {
-  AddFilesOptions, AppendOptions, AppendStreamOptions, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
+  AddFilesOptions, AppendOptions, AppendStreamOptions, ArrowInput, AtSnapshot, ColumnDefinition, CommitOptions, CreateTableOptions, OpenOptions,
   PartitionKey, Predicate, ReadOptions, Snapshot, Table,
 } from './types.js';
 import { copyRow, copyValue, observePromises, type DataType, type Row, type Value } from './values.js';
-import { append, appendStream, modify, type Update } from './write.js';
+import { append, appendArrow, appendStream, modify, type Update } from './write.js';
 
 type Read = <T>(at: AtSnapshot, work: (ctx: Context) => Promise<T>) => Promise<T>;
 type Write<T> = (options: CommitOptions, work: (tx: Commit) => Promise<void>) => Promise<T>;
@@ -89,6 +90,17 @@ class Operations<Result> {
     }, (tx, input) => ddl.createTable(tx, name, input.columns, input.partitionBy));
   }
 
+  /** Infer scalar columns and commit the table and its initial data in one snapshot. */
+  createTableFromArrow(name: string, source: ArrowInput, options: CreateTableOptions = {}) {
+    return this.submit(() => {
+      const { partitionBy, ...commit } = options;
+      return [commit, { partitionBy: structuredClone(partitionBy), batch: captureArrow(source) }];
+    }, async (tx, { batch, partitionBy }) => {
+      await ddl.createTable(tx, name, batch.columns, partitionBy);
+      await appendArrow(tx, name, batch);
+    });
+  }
+
   dropTable(name: string, options: CommitOptions = {}) {
     return this.mutate(options, tx => ddl.dropTable(tx, name));
   }
@@ -132,6 +144,14 @@ class Operations<Result> {
         throw error;
       }
     }, (tx, input) => append(tx, name, input.batch, input.inline));
+  }
+
+  /** Append a scalar Arrow table or record batch by column name. */
+  appendArrow(name: string, source: ArrowInput, options: AppendOptions = {}) {
+    return this.submit(() => {
+      const { inline, ...commit } = options;
+      return [commit, { inline, batch: captureArrow(source) }];
+    }, (tx, input) => appendArrow(tx, name, input.batch, input.inline));
   }
 
   /** Pull rows in bounded batches and publish the Parquet files together in a single snapshot. */

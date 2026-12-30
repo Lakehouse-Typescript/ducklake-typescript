@@ -50,6 +50,10 @@ try {
 
 Pass `snapshot: first.id` to read the original `12.50` amount. Leave it out to get the updated `15.00`. You can reopen the same SQLite file later to query either version.
 
+## Write Arrow data
+
+Pass a table or record batch from `arrow-typescript` or Apache Arrow JS to [`createTableFromArrow`](GUIDE.md#arrow-writes). The schema and first batch share one snapshot. Use `appendArrow` to add more data by column name.
+
 ## Work with Parquet files
 
 Use [streaming scans](GUIDE.md#streaming-scans) to read selected columns from local files or [object storage](GUIDE.md#object-storage). A limit or an early exit releases the open data and delete readers.

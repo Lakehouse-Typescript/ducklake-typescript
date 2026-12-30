@@ -92,6 +92,7 @@ to address a schema or nested schema. Match row object keys to the column names.
 | `addColumn`, `renameColumn`, `dropColumn`, `setDefault`, `promoteColumn` | Evolve the schema by field ID. Initial defaults fill older files. Current defaults apply to new rows. Promote a null column to a scalar, widen integers within the same sign or widen float32 to float64. |
 | `setPartitioning(name, keys)` | Group future writes by column or calendar keys. Use an empty array for unpartitioned writes. |
 | `append(name, rows)` | Write one Parquet file per partition in this batch. Pass `{ inline: true }` to store a small batch directly in SQL. |
+| `createTableFromArrow(name, source)`, `appendArrow(name, source)` | [Write Arrow columns](#arrow-writes) from a table or record batch. |
 | `appendStream(name, rows, options)` | [Stream a cursor](#streaming-appends) into Parquet files in one snapshot. |
 | `addFiles(name, paths, options)` | [Register Parquet files](#register-parquet-files) in partitioned and unpartitioned tables. Pass `readLimits` and `signal` to control validation. |
 | `delete(name, predicate)`, `update(name, predicate, patch)` | Use synchronous callbacks. Return a boolean from the predicate and a partial row from the patch. Updates preserve logical row IDs. |
@@ -110,6 +111,43 @@ Promoting `float32` to `float64` preserves the original binary values. For
 example, filter for an earlier FLOAT reading with `{ where: { value: Math.fround(0.1) } }`
 and a new DOUBLE reading with `{ where: { value: 0.1 } }`. File and table
 statistics retain the precision of each reading.
+
+## Arrow writes
+
+Install your choice of `arrow-typescript` or Apache Arrow JS alongside
+`ducklake-typescript`. Both expose the table and record batch methods
+that DuckLake reads. This example uses `arrow-typescript` and an open lake.
+
+```ts
+import { tableFromArrays } from 'arrow-typescript';
+
+const orders = tableFromArrays({
+  id: BigInt64Array.of(9007199254740993n, 9007199254740994n),
+  city: ['Oslo', 'Paris'],
+});
+const first = await lake.createTableFromArrow('deliveries', orders.slice(0, 1), {
+  partitionBy: ['city'],
+});
+await lake.appendArrow('deliveries', orders.slice(1), { expectedSnapshot: first.id });
+console.log(await lake.read('deliveries', { snapshot: first.id }));
+// [{ id: 9007199254740993n, city: 'Oslo' }]
+```
+
+For IPC files and streams, pass the result of `tableFromIPC(bytes)`.
+Creation infers column names, types and nullability from the schema, even for
+an empty table. Booleans, 8 to 64 bit signed and unsigned integers, float32,
+float64 and null retain their types. UTF-8 maps to `varchar` and binary to
+`blob`, including large offsets, views and fixed-size binary. Dictionary
+vectors contribute their decoded values. Use explicit conversions for
+temporal, decimal and nested data.
+
+Appends match exact column names and compatible types in any order. Each
+field uses its declared type or the Arrow null type for an all-null column.
+Omitted fields use the current DuckLake defaults. Required columns are checked
+before writing. Both methods capture values when called, including binary
+slices, and write directly from columns to Parquet. `appendArrow` also accepts
+`{ inline: true }` for small SQL inserts. Use `tx.appendArrow` on successive
+record batches inside a [transaction](#transactions) to publish them together.
 
 ## Streaming appends
 
