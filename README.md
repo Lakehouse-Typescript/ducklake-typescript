@@ -2,7 +2,7 @@
 
 Read and write [DuckLake 1.1](https://ducklake.select/docs/stable/specification/introduction) tables in Node.js. A SQLite or PostgreSQL catalog tracks snapshots and schema changes. [Parquet TypeScript](https://www.npmjs.com/package/parquet-typescript) writes the data files and records which row positions to delete.
 
-Node.js 22.18+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#check-a-snapshot-across-sessions) · [Features](https://github.com/Lakehouse-Typescript/ducklake-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/ducklake-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.18+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Check a snapshot across sessions](#check-a-snapshot-across-sessions) · [Features](https://github.com/Lakehouse-Typescript/ducklake-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/ducklake-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -68,9 +68,13 @@ Use the [on-disk catalog](#keep-snapshots-on-disk) to reopen the orders table. C
 
 [Catalog guide](GUIDE.md) · [Transactions](GUIDE.md#transactions) · [Compatibility](GUIDE.md#values-and-compatibility) · [Verification](GUIDE.md#verification)
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/orders.ts). Compare the original snapshot with the current orders.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command imports `DuckLake` from the archive and prints its name.
+Run these commands from the repository root to test the package in a temporary project. The final command prints `DuckLake`, confirming that the installed package exports it.
 
 ```sh
 npm install

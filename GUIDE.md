@@ -1,6 +1,8 @@
 # DuckLake catalogs, snapshots and storage
 
-[Quick start](README.md) · [Read and write](#read-and-write) · [Transactions](#transactions) · [Compatibility](#values-and-compatibility) · [Verification](#verification)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Features](FEATURES.md)
+
+[Read and write](#read-and-write) · [Transactions](#transactions) · [Compatibility](#values-and-compatibility) · [Verification](#verification)
 
 ## Catalogs and files
 

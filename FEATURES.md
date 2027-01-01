@@ -1,11 +1,11 @@
 # DuckLake features
 
-[Quick start](README.md) · [Catalog and storage guide](GUIDE.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Guide](GUIDE.md)
 
 ## Bring Parquet files into a lake
 
 - Open a [SQLite or PostgreSQL catalog](GUIDE.md#catalogs-and-files) and store data locally or in [object storage](GUIDE.md#object-storage).
-- [Register existing Parquet files](GUIDE.md#register-parquet-files) in place, or partition new writes by column value or [calendar period](GUIDE.md#calendar-partitions).
+- [Register existing Parquet files](GUIDE.md#register-parquet-files) in place. For new writes, choose partitions by column value or [calendar period](GUIDE.md#calendar-partitions).
 
 ## Commit changes together
 
