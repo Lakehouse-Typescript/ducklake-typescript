@@ -160,8 +160,17 @@ Creation infers column names, types and nullability from the schema, even for
 an empty table. Booleans, 8 to 64 bit signed and unsigned integers, float32,
 float64 and null retain their types. UTF-8 maps to `varchar` and binary to
 `blob`, including large offsets, views and fixed-size binary. Dictionary
-vectors contribute their decoded values. Use explicit conversions for
-temporal, decimal and nested data.
+and run-end encoded columns contribute their decoded values.
+
+With either library, DuckLake preserves decimals exactly up to
+38 digits, including negative scales expanded to whole numbers. Dates use
+epoch days. Supply midnight UTC for `date64` and whole microseconds for time
+of day. Local timestamps keep their declared precision. Zoned timestamps
+preserve the instant as UTC, with nanosecond precision for `ns` input and
+microseconds for the other units. For Apache Arrow JS timestamps, DuckLake
+reads integer ticks directly from each chunk so adjacent nanoseconds stay
+distinct across slices, record batches and dictionary lookups. Conversion checks finish before publication,
+so a precision error leaves the current snapshot available for a retry.
 
 Appends match exact column names and compatible types in any order. Each
 field uses its declared type or the Arrow null type for an all-null column.

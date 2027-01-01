@@ -110,6 +110,10 @@ with duckdb.connect(config=config) as db:
         result = [read(db, int(args[0]), sql), read(db, sql=sql)]
         db.execute("INSERT INTO lake.epochs VALUES (6, '1970-01-01 00:00:00')")
         result.append(read(db, sql="SELECT id, ts::VARCHAR AS ts FROM lake.epochs"))
+    elif mode == "arrow":
+        db.execute(f"ATTACH {catalog} AS lake (READ_ONLY)")
+        result = db.execute("SELECT amount::VARCHAR, epoch_ns(instant)::VARCHAR, epoch_us(wall) "
+                            "FROM lake.ledger ORDER BY instant").fetchall()
     elif mode == "partitioned":
         result = partitioned(db, catalog)
     elif mode == "mixed":

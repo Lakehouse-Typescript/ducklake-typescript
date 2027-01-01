@@ -218,8 +218,35 @@ async function calendar(catalog) {
   console.log('DuckDB verified a month-boundary update and read both appended and imported epoch partitions.');
 }
 
+async function arrowLedger(catalog) {
+  const columns = [
+    ['amount', { kind: 'decimal', precision: 38, scale: 9 }, [-12345678901234567890123456789123456789n, 1n]],
+    ['instant', { kind: 'timestamp', unit: 'ns', timezone: 'Asia/Tokyo' }, [1700000000000000001n, 1700000000000000002n]],
+    ['wall', { kind: 'timestamp', unit: 'ms' }, [-1n, null]],
+  ];
+  const lake = await DuckLake.open({ catalog, dataPath: catalog + '.files' });
+  try {
+    await lake.createTableFromArrow('ledger', {
+      numRows: 2, numCols: columns.length,
+      schema: { fields: columns.map(([name, type]) => ({ name, type, nullable: true })) },
+      getChildAt(index) {
+        const [, type, values] = columns[index];
+        return { type, length: values.length, get: row => values[row] };
+      },
+    });
+  } finally {
+    await lake.close();
+  }
+  assert.deepEqual(reference('arrow', catalog), [
+    ['-12345678901234567890123456789.123456789', '1700000000000000001', -1000],
+    ['0.000000001', '1700000000000000002', null],
+  ]);
+  console.log('DuckDB distinguished adjacent Arrow nanoseconds and read exact 38-digit decimals.');
+}
+
 const directory = await mkdtemp(join(tmpdir(), 'ducklake-reference-'));
 try {
+  await arrowLedger(join(directory, 'arrow.sqlite'));
   await widenFloat(join(directory, 'float.sqlite'));
   await calendar(join(directory, 'calendar.sqlite'));
   await roundtrip(join(directory, 'typescript.sqlite'));
