@@ -1,11 +1,13 @@
 import { CommitOutcomeUnknownError, type SqlCatalog, type SqlSession, type SqlValue } from './sql.js';
 
-interface PostgreSQLClient {
-  query(sql: string, params?: SqlValue[]): Promise<{
-    command: string;
-    fields: { name: string; dataTypeID: number }[];
-    rows: Record<string, unknown>[];
-  }>;
+export interface PostgreSQLResult {
+  command: string;
+  fields: { name: string; dataTypeID: number }[];
+  rows: Record<string, unknown>[];
+}
+
+export interface PostgreSQLClient {
+  query(sql: string, params?: SqlValue[]): Promise<PostgreSQLResult>;
   release(destroy?: boolean): void;
 }
 
